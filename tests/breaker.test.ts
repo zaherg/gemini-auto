@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   checkTripped,
@@ -79,5 +85,28 @@ describe("breaker", () => {
       return state.consecutiveDenials;
     });
     expect(ran).toBe(1);
+  });
+
+  test("throws on corrupted state file and skips rewriting unchanged state", async () => {
+    const stateDir = join(dir, "state");
+    mkdirSync(stateDir, { recursive: true });
+    const hashCorrupt = createHash("sha256").update("c-bad").digest("hex");
+    writeFileSync(join(stateDir, `cb_${hashCorrupt}.json`), "{broken", "utf8");
+    await expect(
+      withBreakerLock(dir, "c-bad", () => "ok"),
+    ).rejects.toThrow();
+
+    await withBreakerLock(dir, "c-unchanged", (state) => {
+      observeUserEpoch(state, "e1");
+    });
+    const hashUnchanged = createHash("sha256").update("c-unchanged").digest("hex");
+    const stateFile = join(stateDir, `cb_${hashUnchanged}.json`);
+    const beforeStat = statSync(stateFile);
+    await withBreakerLock(dir, "c-unchanged", (state) => {
+      expect(checkTripped(state, CFG)).toBeNull();
+    });
+    const afterStat = statSync(stateFile);
+    expect(afterStat.ino).toBe(beforeStat.ino);
+    expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
   });
 });

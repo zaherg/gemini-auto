@@ -10,81 +10,101 @@ const WRAPPER_PREFIXES = new Set([
   "nice",
   "exec",
   "builtin",
+  "stdbuf",
 ]);
-const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"]);
+const WRAPPER_ARG_FLAGS: Record<string, ReadonlySet<string>> = {
+  sudo: new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "-R", "-T"]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  doas: new Set(["-u", "-C"]),
+  nice: new Set(["-n", "--adjustment"]),
+  exec: new Set(["-a"]),
+  time: new Set(["-f", "-o"]),
+  stdbuf: new Set(["-i", "-o", "-e"]),
+};
 const ENV_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const STANDALONE_REDIR_RE = /^(?:\d*[<>]{1,2}|&>>?)$/;
+const ATTACHED_REDIR_RE = /^(?:\d*[<>]{1,2}|&>>?)\S/;
+const WORD_START_BOUNDARY_RE = /[\s;&|()`{}]/;
+const BRACE_OPEN_PREV_RE = /[\s;&|({]/;
 
-function stripOuterWrapper(segment: string, open: string, close: string): string | null {
-  if (!segment.startsWith(open) || !segment.endsWith(close)) {
-    return null;
-  }
-  let depth = 0;
+function normalizeShellSource(src: string): string {
+  let out = "";
   let inSingle = false;
   let inDouble = false;
+  let inComment = false;
   let escaped = false;
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i];
+  let atWordStart = true;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (inComment) {
+      if (ch === "\r" && src[i + 1] === "\n") {
+        out += "\n";
+        i += 1;
+        inComment = false;
+        atWordStart = true;
+      } else if (ch === "\n") {
+        out += "\n";
+        inComment = false;
+        atWordStart = true;
+      }
+      continue;
+    }
     if (escaped) {
+      out += ch;
       escaped = false;
+      atWordStart = false;
       continue;
     }
     if (ch === "\\" && !inSingle) {
+      // POSIX removes unquoted/double-quoted backslash-newline continuations, never inside comments or single quotes.
+      if (src[i + 1] === "\n") {
+        i += 1;
+        continue;
+      }
+      if (src[i + 1] === "\r" && src[i + 2] === "\n") {
+        i += 2;
+        continue;
+      }
       escaped = true;
+      out += ch;
+      atWordStart = false;
       continue;
     }
     if (ch === "'" && !inDouble) {
       inSingle = !inSingle;
+      out += ch;
+      atWordStart = false;
       continue;
     }
     if (ch === '"' && !inSingle) {
       inDouble = !inDouble;
+      out += ch;
+      atWordStart = false;
       continue;
     }
-    if (inSingle || inDouble) continue;
-    if (ch === open) depth += 1;
-    else if (ch === close) {
-      depth -= 1;
-      if (depth === 0 && i < segment.length - 1) {
-        return null;
-      }
+    if (!inSingle && !inDouble && ch === "#" && atWordStart) {
+      inComment = true;
+      continue;
     }
+    out += ch;
+    atWordStart = !inSingle && !inDouble && WORD_START_BOUNDARY_RE.test(ch);
   }
-  if (depth !== 0) return null;
-  return segment.slice(1, -1).trim();
+  return out;
 }
 
-export function cleanCommand(command: string): string {
-  let s = command.replace(/\\\r\n/g, " ").replace(/\\\n/g, " ").trim();
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const unwrappedParen = stripOuterWrapper(s, "(", ")");
-    if (unwrappedParen !== null) {
-      s = unwrappedParen;
-      changed = true;
-      continue;
-    }
-    const unwrappedBrace = stripOuterWrapper(s, "{", "}");
-    if (unwrappedBrace !== null) {
-      s = unwrappedBrace;
-      changed = true;
-      continue;
-    }
-    const match = ENV_ASSIGNMENT_RE.exec(s);
-    if (match) {
-      s = s.slice(match[0].length).trimStart();
-      changed = true;
-    }
-  }
-  return s.trim();
-}
-
-function findMatchingCommandSubEnd(src: string, startAfterOpen: number): number {
-  const frames: Array<{ quote: "none" | "single" | "double"; parenDepth: number }> = [
-    { quote: "none", parenDepth: 0 },
-  ];
+function buildDelimiterMatches(src: string): Map<number, number> {
+  const matches = new Map<number, number>();
+  const frames: Array<{
+    kind: "root" | "cmdsub" | "paren" | "brace";
+    openIndex: number;
+    quote: "none" | "single" | "double";
+  }> = [{ kind: "root", openIndex: -1, quote: "none" }];
+  let inBacktick = false;
+  let backtickStart = -1;
   let escaped = false;
-  for (let i = startAfterOpen; i < src.length; i += 1) {
+
+  for (let i = 0; i < src.length; i += 1) {
     const ch = src[i];
     const top = frames[frames.length - 1];
     if (escaped) {
@@ -93,6 +113,14 @@ function findMatchingCommandSubEnd(src: string, startAfterOpen: number): number 
     }
     if (ch === "\\" && top.quote !== "single") {
       escaped = true;
+      continue;
+    }
+    if (inBacktick) {
+      if (ch === "`") {
+        matches.set(backtickStart, i);
+        inBacktick = false;
+        backtickStart = -1;
+      }
       continue;
     }
     if (ch === "'" && top.quote !== "double") {
@@ -104,84 +132,140 @@ function findMatchingCommandSubEnd(src: string, startAfterOpen: number): number 
       continue;
     }
     if (top.quote === "single") continue;
+
+    if (ch === "`") {
+      inBacktick = true;
+      backtickStart = i;
+      continue;
+    }
     if (ch === "$" && src[i + 1] === "(") {
-      frames.push({ quote: "none", parenDepth: 0 });
+      frames.push({ kind: "cmdsub", openIndex: i, quote: "none" });
       i += 1;
       continue;
     }
     if (top.quote === "double") continue;
-    if (ch === "(") {
-      top.parenDepth += 1;
+
+    if (ch === "(" && src[i - 1] !== "$") {
+      frames.push({ kind: "paren", openIndex: i, quote: "none" });
+      continue;
+    }
+    if (
+      ch === "{" &&
+      src[i - 1] !== "$" &&
+      (i === 0 || BRACE_OPEN_PREV_RE.test(src[i - 1])) &&
+      /\s/.test(src[i + 1] ?? "")
+    ) {
+      frames.push({ kind: "brace", openIndex: i, quote: "none" });
       continue;
     }
     if (ch === ")") {
-      if (top.parenDepth > 0) {
-        top.parenDepth -= 1;
-      } else if (frames.length > 1) {
+      if (top.kind === "paren" || top.kind === "cmdsub") {
         frames.pop();
-      } else {
-        return i;
+        matches.set(top.openIndex, i);
+      }
+      continue;
+    }
+    if (ch === "}") {
+      if (top.kind === "brace") {
+        frames.pop();
+        matches.set(top.openIndex, i);
       }
     }
   }
-  return -1;
+  return matches;
 }
 
-function findMatchingGroupEnd(
+function stripOuterWrappers(
   src: string,
-  startAfterOpen: number,
-  open: string,
-  close: string,
-): number {
-  let depth = 1;
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = startAfterOpen; i < src.length; i += 1) {
-    const ch = src[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (ch === "\\" && !inSingle) {
-      escaped = true;
-      continue;
-    }
-    if (ch === "'" && !inDouble) {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (ch === '"' && !inSingle) {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (inSingle || inDouble) continue;
-    if (ch === open) depth += 1;
-    else if (ch === close) {
-      depth -= 1;
-      if (depth === 0) return i;
-    }
+  matches?: Map<number, number>,
+): string {
+  let lo = 0;
+  let hi = src.length - 1;
+  while (lo <= hi && /\s/.test(src[lo])) lo += 1;
+  while (hi >= lo && /\s/.test(src[hi])) hi -= 1;
+  if (lo >= hi || (src[lo] !== "(" && src[lo] !== "{")) {
+    return src.slice(lo, hi + 1);
   }
-  return -1;
+  const map = matches ?? buildDelimiterMatches(src);
+  while (lo < hi) {
+    while (lo <= hi && /\s/.test(src[lo])) lo += 1;
+    while (hi >= lo && /\s/.test(src[hi])) hi -= 1;
+    if (lo >= hi) break;
+    const ch = src[lo];
+    if ((ch === "(" || ch === "{") && map.get(lo) === hi) {
+      lo += 1;
+      hi -= 1;
+      continue;
+    }
+    break;
+  }
+  return src.slice(lo, hi + 1);
 }
 
-function findMatchingBacktickEnd(src: string, startAfterOpen: number): number {
-  let escaped = false;
-  for (let i = startAfterOpen; i < src.length; i += 1) {
-    const ch = src[i];
-    if (escaped) {
-      escaped = false;
-      continue;
+export function cleanCommand(command: string): string {
+  let s = normalizeShellSource(command).trim();
+  while (s.length > 0) {
+    const prev = s;
+    s = stripOuterWrappers(s);
+    const match = ENV_ASSIGNMENT_RE.exec(s);
+    if (match) {
+      s = s.slice(match[0].length).trimStart();
     }
-    if (ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (ch === "`") {
-      return i;
-    }
+    if (s === prev) break;
   }
-  return -1;
+  return s.trim();
+}
+
+function flagTakesArg(wrapperBase: string, flag: string): boolean {
+  const argFlags = WRAPPER_ARG_FLAGS[wrapperBase];
+  if (!argFlags) return false;
+  if (argFlags.has(flag)) return true;
+  if (/^-[a-zA-Z]+$/.test(flag) && flag.length > 2) {
+    return argFlags.has(`-${flag[flag.length - 1]}`);
+  }
+  return false;
+}
+
+export function stripCommandWrappers(tokens: string[]): number {
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    const base = tok.split("/").pop() ?? tok;
+    if (tok === "!" || tok === "(" || tok === "{" || ENV_TOKEN_RE.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (STANDALONE_REDIR_RE.test(tok)) {
+      i += 2;
+      continue;
+    }
+    if (ATTACHED_REDIR_RE.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (WRAPPER_PREFIXES.has(base)) {
+      i += 1;
+      while (i < tokens.length) {
+        const flag = tokens[i];
+        if (flag === "--") {
+          i += 1;
+          break;
+        }
+        if (base === "env" && ENV_TOKEN_RE.test(flag)) {
+          i += 1;
+          continue;
+        }
+        if (!flag.startsWith("-")) break;
+        i += 1;
+        if (flagTakesArg(base, flag) && i < tokens.length) {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    break;
+  }
+  return i;
 }
 
 function extractInlineShellCommand(segment: string): string | null {
@@ -190,17 +274,44 @@ function extractInlineShellCommand(segment: string): string | null {
   while (i < tokens.length) {
     const tok = tokens[i];
     const base = tok.split("/").pop() ?? tok;
-    if (tok === "!" || ENV_TOKEN_RE.test(tok)) {
+    if (tok === "!" || tok === "(" || tok === "{" || ENV_TOKEN_RE.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (STANDALONE_REDIR_RE.test(tok)) {
+      i += 2;
+      continue;
+    }
+    if (ATTACHED_REDIR_RE.test(tok)) {
       i += 1;
       continue;
     }
     if (WRAPPER_PREFIXES.has(base)) {
       i += 1;
-      while (i < tokens.length && tokens[i].startsWith("-")) {
+      while (i < tokens.length) {
         const flag = tokens[i];
+        if (flag === "--") {
+          i += 1;
+          break;
+        }
+        if (base === "env") {
+          if (flag === "-S" || flag === "--split-string") {
+            return i + 1 < tokens.length ? tokens[i + 1] : null;
+          }
+          if (flag.startsWith("--split-string=")) {
+            return flag.slice("--split-string=".length) || null;
+          }
+          if (flag.startsWith("-S") && flag.length > 2) {
+            return flag.slice(2);
+          }
+          if (ENV_TOKEN_RE.test(flag)) {
+            i += 1;
+            continue;
+          }
+        }
+        if (!flag.startsWith("-")) break;
         i += 1;
-        if (flag === "--") break;
-        if (base === "sudo" && SUDO_ARG_FLAGS.has(flag) && i < tokens.length) {
+        if (flagTakesArg(base, flag) && i < tokens.length) {
           i += 1;
         }
       }
@@ -214,30 +325,24 @@ function extractInlineShellCommand(segment: string): string | null {
   for (let j = i + 1; j < tokens.length; j += 1) {
     const tok = tokens[j];
     if (tok === "--") break;
-    if (/^-[a-zA-Z]*c$/.test(tok)) {
-      return j + 1 < tokens.length ? tokens[j + 1] : null;
+    if (tok === "-o" || tok === "+o") {
+      j += 1;
+      continue;
     }
-    if (!tok.startsWith("-")) break;
+    if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(tok)) {
+      let k = j + 1;
+      if (tokens[k] === "--") k += 1;
+      return k < tokens.length ? tokens[k] : null;
+    }
+    if (!tok.startsWith("-") && !tok.startsWith("+")) break;
   }
   return null;
 }
 
 function extractInto(src: string, out: string[], depth = 0): void {
   if (depth > 8) return;
-  let normalized = src.replace(/\\\r\n/g, " ").replace(/\\\n/g, " ").trim();
-  while (true) {
-    const unwrappedParen = stripOuterWrapper(normalized, "(", ")");
-    if (unwrappedParen !== null) {
-      normalized = unwrappedParen;
-      continue;
-    }
-    const unwrappedBrace = stripOuterWrapper(normalized, "{", "}");
-    if (unwrappedBrace !== null) {
-      normalized = unwrappedBrace;
-      continue;
-    }
-    break;
-  }
+  const normalized = stripOuterWrappers(normalizeShellSource(src).trim());
+  const matches = buildDelimiterMatches(normalized);
 
   let inSingle = false;
   let inDouble = false;
@@ -278,8 +383,8 @@ function extractInto(src: string, out: string[], depth = 0): void {
     if (inSingle) continue;
 
     if (ch === "$" && normalized[i + 1] === "(") {
-      const end = findMatchingCommandSubEnd(normalized, i + 2);
-      if (end !== -1) {
+      const end = matches.get(i);
+      if (end !== undefined) {
         const inner = normalized.slice(i + 2, end);
         if (inner.trim().length > 0) {
           nested.push(inner);
@@ -290,8 +395,8 @@ function extractInto(src: string, out: string[], depth = 0): void {
     }
 
     if (ch === "`") {
-      const end = findMatchingBacktickEnd(normalized, i + 1);
-      if (end !== -1) {
+      const end = matches.get(i);
+      if (end !== undefined) {
         const inner = normalized.slice(i + 1, end).replace(/\\`/g, "`");
         if (inner.trim().length > 0) {
           nested.push(inner);
@@ -304,8 +409,8 @@ function extractInto(src: string, out: string[], depth = 0): void {
     if (inDouble) continue;
 
     if (ch === "(" && normalized[i - 1] !== "$") {
-      const end = findMatchingGroupEnd(normalized, i + 1, "(", ")");
-      if (end !== -1) {
+      const end = matches.get(i);
+      if (end !== undefined) {
         const inner = normalized.slice(i + 1, end);
         if (inner.trim().length > 0) {
           nested.push(inner);
@@ -321,8 +426,8 @@ function extractInto(src: string, out: string[], depth = 0): void {
       (i === segStart || /\s/.test(normalized[i - 1] ?? "")) &&
       /\s/.test(normalized[i + 1] ?? "")
     ) {
-      const end = findMatchingGroupEnd(normalized, i + 1, "{", "}");
-      if (end !== -1) {
+      const end = matches.get(i);
+      if (end !== undefined) {
         const inner = normalized.slice(i + 1, end);
         if (inner.trim().length > 0) {
           nested.push(inner);
@@ -381,13 +486,14 @@ export function extractCommands(command: string): string[] {
 }
 
 export function tokenizeSimple(command: string): string[] {
+  const src = normalizeShellSource(command);
   const tokens: string[] = [];
   let current = "";
   let inSingle = false;
   let inDouble = false;
   let escaped = false;
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
     if (escaped) {
       current += ch;
       escaped = false;

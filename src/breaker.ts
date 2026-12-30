@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
-  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -86,34 +85,45 @@ function inspectLock(lockPath: string): LockInspection {
 }
 
 function loadState(filePath: string): BreakerState {
-  if (!existsSync(filePath)) return defaultState();
+  let text: string;
   try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    text = readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
       return defaultState();
     }
-    const obj = raw as Record<string, unknown>;
-    const consecutiveDenials =
-      typeof obj.consecutiveDenials === "number" &&
-      Number.isInteger(obj.consecutiveDenials) &&
-      obj.consecutiveDenials >= 0
-        ? obj.consecutiveDenials
-        : 0;
-    const history = Array.isArray(obj.history)
-      ? obj.history.filter(
-          (item): item is "allow" | "deny" =>
-            item === "allow" || item === "deny",
-        )
-      : [];
-    const authorizationEpoch =
-      typeof obj.authorizationEpoch === "string" &&
-      obj.authorizationEpoch.length > 0
-        ? obj.authorizationEpoch
-        : undefined;
-    return { consecutiveDenials, history, authorizationEpoch };
-  } catch {
-    return defaultState();
+    throw err;
   }
+  const raw = JSON.parse(text) as unknown;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new Error("Corrupted circuit breaker state");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.consecutiveDenials !== "number" ||
+    !Number.isInteger(obj.consecutiveDenials) ||
+    obj.consecutiveDenials < 0
+  ) {
+    throw new Error("Corrupted circuit breaker state");
+  }
+  if (
+    !Array.isArray(obj.history) ||
+    obj.history.some((item) => item !== "allow" && item !== "deny")
+  ) {
+    throw new Error("Corrupted circuit breaker state");
+  }
+  if (
+    obj.authorizationEpoch !== undefined &&
+    (typeof obj.authorizationEpoch !== "string" ||
+      obj.authorizationEpoch.length === 0)
+  ) {
+    throw new Error("Corrupted circuit breaker state");
+  }
+  return {
+    consecutiveDenials: obj.consecutiveDenials,
+    history: obj.history as Array<"allow" | "deny">,
+    authorizationEpoch: obj.authorizationEpoch as string | undefined,
+  };
 }
 
 function saveStateAtomic(filePath: string, state: BreakerState): void {
@@ -218,6 +228,9 @@ export async function withBreakerLock<T>(
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
         throw err;
       }
+      if (Date.now() >= deadline) {
+        throw new Error("Timed out acquiring circuit breaker lock");
+      }
       const info = inspectLock(lockPath);
       if (info.stale && info.ino !== undefined && info.mtimeMs !== undefined) {
         await sleep(LOCK_POLL_MS);
@@ -231,17 +244,17 @@ export async function withBreakerLock<T>(
         }
         continue;
       }
-      if (Date.now() >= deadline) {
-        throw new Error("Timed out acquiring circuit breaker lock");
-      }
       await sleep(LOCK_POLL_MS);
     }
   }
 
   try {
     const state = loadState(filePath);
+    const before = JSON.stringify(state);
     const result = await fn(state);
-    saveStateAtomic(filePath, state);
+    if (JSON.stringify(state) !== before) {
+      saveStateAtomic(filePath, state);
+    }
     return result;
   } finally {
     try {

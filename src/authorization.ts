@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants,
   fstatSync,
   lstatSync,
   openSync,
   readSync,
   realpathSync,
+  type Stats,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   isPlainObject,
   type AuthorizationDiagnostics,
@@ -148,52 +150,51 @@ function lastUserInputEvidence(raw: unknown): {
   };
 }
 
-interface TailRead {
+interface ChunkRead {
   text: string;
   bytesRead: number;
-  tailUsed: boolean;
-  fileSize: number;
+  consumedStart: number;
+  noNewlineInChunk: boolean;
 }
 
-function readTailUtf8(filePath: string, maxBytes: number): TailRead | null {
-  let fd: number | undefined;
+function readChunk(
+  fd: number,
+  offset: number,
+  length: number,
+  trimFirstPartialLine: boolean,
+): ChunkRead | null {
   try {
-    fd = openSync(filePath, "r");
-    const stat = fstatSync(fd);
-    if (!stat.isFile()) return null;
-    const length = stat.size;
-    const offset = Math.max(0, length - maxBytes);
-    const toRead = length - offset;
-    const buffer = Buffer.allocUnsafe(toRead);
+    const buffer = Buffer.allocUnsafe(length);
     let total = 0;
-    while (total < toRead) {
-      const n = readSync(fd, buffer, total, toRead - total, offset + total);
+    while (total < length) {
+      const n = readSync(fd, buffer, total, length - total, offset + total);
       if (n === 0) break;
       total += n;
     }
     let slice = buffer.subarray(0, total);
-    if (offset > 0) {
+    let consumedStart = offset;
+    if (trimFirstPartialLine) {
       const nlIndex = slice.indexOf(0x0a);
-      if (nlIndex === -1) return null;
+      if (nlIndex === -1) {
+        return {
+          text: "",
+          bytesRead: total,
+          consumedStart: offset + total,
+          noNewlineInChunk: true,
+        };
+      }
+      consumedStart = offset + nlIndex + 1;
       slice = slice.subarray(nlIndex + 1);
     }
     const decoder = new TextDecoder("utf-8", { fatal: true });
     return {
       text: decoder.decode(slice),
       bytesRead: total,
-      tailUsed: offset > 0,
-      fileSize: length,
+      consumedStart,
+      noNewlineInChunk: false,
     };
   } catch {
     return null;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        // Ignore close errors.
-      }
-    }
   }
 }
 
@@ -263,54 +264,51 @@ function parseTranscriptLine(
   };
 }
 
-function scanTranscriptTail(
-  tail: TailRead,
+interface ScanState {
+  messages: UserMessage[];
+  previousStep: number | null;
+  windowLimitReached: boolean;
+  historyFallback?: string;
+}
+
+function scanChunkBackwards(
+  text: string,
   currentStep: number | null,
   conversationId: string,
   messageSource: string,
-): {
-  messages: UserMessage[];
-  windowLimitReached: boolean;
-  historyFallback?: string;
-  errorReason?: string;
-} {
-  const messages: UserMessage[] = [];
-  let previousStep: number | null = null;
-  let windowLimitReached = false;
-  let historyFallback: string | undefined;
-
-  const lines = tail.text
-    .split(/\r?\n/)
-    .filter((line) => line.trim().length > 0);
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    if (messages.length >= USER_MESSAGE_LIMIT) {
-      windowLimitReached = true;
-      break;
+  state: ScanState,
+): string | undefined {
+  let lineEnd = text.length;
+  while (lineEnd > 0) {
+    const nlIdx = text.lastIndexOf("\n", lineEnd - 1);
+    const lineStart = nlIdx === -1 ? 0 : nlIdx + 1;
+    const rawLine = text.slice(lineStart, lineEnd);
+    lineEnd = nlIdx === -1 ? 0 : nlIdx;
+    if (rawLine.trim().length === 0) continue;
+    if (state.messages.length >= USER_MESSAGE_LIMIT) {
+      state.windowLimitReached = true;
+      return undefined;
     }
     const parsed = parseTranscriptLine(
-      lines[i],
+      rawLine,
       currentStep,
-      previousStep,
+      state.previousStep,
       conversationId,
       messageSource,
     );
     if (parsed.kind === "skip") continue;
     if (parsed.kind === "invalid") {
-      if (messages.length > 0) {
-        messages.splice(1);
-        historyFallback = "latest_only";
-        break;
+      if (state.messages.length > 0) {
+        state.messages.splice(1);
+        state.historyFallback = "latest_only";
+        return undefined;
       }
-      return {
-        messages: [],
-        windowLimitReached: false,
-        errorReason: parsed.reason,
-      };
+      return parsed.reason;
     }
-    previousStep = parsed.step;
-    messages.push(parsed.message);
+    state.previousStep = parsed.step;
+    state.messages.push(parsed.message);
   }
-  return { messages, windowLimitReached, historyFallback };
+  return undefined;
 }
 
 type TranscriptScanResult =
@@ -335,53 +333,136 @@ function readAndScanTranscript(
   currentStep: number | null,
   messageSource: string,
 ): TranscriptScanResult {
-  let tail = readTailUtf8(realTranscript, INITIAL_TAIL_BYTES);
-  if (!tail) {
-    return { kind: "error", reason: "transcript_read_failed" };
-  }
+  let fd: number | undefined;
+  try {
+    fd = openSync(
+      realTranscript,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      return { kind: "error", reason: "transcript_read_failed" };
+    }
+    const fileSize = stat.size;
+    const offset1 = Math.max(0, fileSize - INITIAL_TAIL_BYTES);
+    const chunk1 = readChunk(fd, offset1, fileSize - offset1, offset1 > 0);
+    if (!chunk1) {
+      return { kind: "error", reason: "transcript_read_failed" };
+    }
 
-  let scan = scanTranscriptTail(
-    tail,
-    currentStep,
-    conversationId,
-    messageSource,
-  );
-  // Expand to 4 MiB only when the initial 256 KiB tail did not fill the 5-message window.
-  if (
-    !scan.errorReason &&
-    scan.messages.length < USER_MESSAGE_LIMIT &&
-    tail.tailUsed &&
-    !scan.historyFallback
-  ) {
-    const expanded = readTailUtf8(realTranscript, MAX_TAIL_BYTES);
-    if (expanded) {
-      tail = expanded;
-      scan = scanTranscriptTail(
-        tail,
+    const state: ScanState = {
+      messages: [],
+      previousStep: null,
+      windowLimitReached: false,
+    };
+    let bytesRead = chunk1.bytesRead;
+    let tailUsed = offset1 > 0;
+    let errorReason: string | undefined;
+
+    if (!chunk1.noNewlineInChunk) {
+      errorReason = scanChunkBackwards(
+        chunk1.text,
         currentStep,
         conversationId,
         messageSource,
+        state,
       );
     }
-  }
 
-  if (scan.errorReason) {
+    // Read only the preceding [offset2, consumedStart) prefix on the same fd when expanding to 4 MiB.
+    if (
+      !errorReason &&
+      state.messages.length < USER_MESSAGE_LIMIT &&
+      offset1 > 0 &&
+      !state.historyFallback
+    ) {
+      const offset2 = Math.max(0, fileSize - MAX_TAIL_BYTES);
+      const end2 = chunk1.noNewlineInChunk ? fileSize : chunk1.consumedStart;
+      tailUsed = offset2 > 0;
+      if (end2 > offset2) {
+        const chunk2 = readChunk(fd, offset2, end2 - offset2, offset2 > 0);
+        if (!chunk2 || (offset2 > 0 && chunk2.noNewlineInChunk)) {
+          return {
+            kind: "error",
+            reason: "transcript_read_failed",
+            bytesRead: bytesRead + (chunk2?.bytesRead ?? 0),
+            tailUsed,
+          };
+        }
+        bytesRead += chunk2.bytesRead;
+        errorReason = scanChunkBackwards(
+          chunk2.text,
+          currentStep,
+          conversationId,
+          messageSource,
+          state,
+        );
+      }
+    }
+
+    if (errorReason) {
+      return {
+        kind: "error",
+        reason: errorReason,
+        bytesRead,
+        tailUsed,
+      };
+    }
+
     return {
-      kind: "error",
-      reason: scan.errorReason,
-      bytesRead: tail.bytesRead,
-      tailUsed: tail.tailUsed,
+      kind: "ok",
+      messages: state.messages,
+      bytesRead,
+      tailUsed,
+      windowLimitReached: state.windowLimitReached,
+      historyFallback: state.historyFallback,
     };
+  } catch {
+    return { kind: "error", reason: "transcript_read_failed" };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
   }
+}
 
-  return {
-    kind: "ok",
-    messages: scan.messages,
-    bytesRead: tail.bytesRead,
-    tailUsed: tail.tailUsed,
-    windowLimitReached: scan.windowLimitReached,
-    historyFallback: scan.historyFallback,
-  };
+type SubpathCheck =
+  | { kind: "missing" }
+  | { kind: "ok"; realPath: string; stat: Stats }
+  | { kind: "rejected"; reason: string }
+  | { kind: "error"; reason: string };
+
+function verifyNonSymlinkSubpath(
+  parentReal: string,
+  segment: string,
+): SubpathCheck {
+  const full = join(parentReal, segment);
+  let stat: Stats;
+  try {
+    stat = lstatSync(full);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+      return { kind: "missing" };
+    }
+    return { kind: "error", reason: "canonicalize_failed" };
+  }
+  if (stat.isSymbolicLink()) {
+    return { kind: "rejected", reason: "foreign_path" };
+  }
+  let realPath: string;
+  try {
+    realPath = realpathSync(full);
+  } catch {
+    return { kind: "rejected", reason: "foreign_path" };
+  }
+  if (realPath !== full) {
+    return { kind: "rejected", reason: "foreign_path" };
+  }
+  return { kind: "ok", realPath, stat };
 }
 
 type RootLookupResult =
@@ -407,6 +488,7 @@ type RootLookupResult =
 
 function isValidSingleSegmentId(id: string): boolean {
   return (
+    id.length > 0 &&
     id !== "." &&
     id !== ".." &&
     !id.includes("/") &&
@@ -417,7 +499,7 @@ function isValidSingleSegmentId(id: string): boolean {
 }
 
 function collectFromRootConversation(
-  artifactDir: string,
+  realParent: string,
   conversationId: string,
   rootConversationId: unknown,
 ): RootLookupResult {
@@ -442,153 +524,57 @@ function collectFromRootConversation(
     };
   }
 
-  let realParent: string;
-  try {
-    realParent = realpathSync(dirname(artifactDir));
-  } catch {
+  const sibling = verifyNonSymlinkSubpath(realParent, rootConversationId);
+  if (sibling.kind === "missing") {
+    return { kind: "empty", reason: "root_no_user_messages" };
+  }
+  if (sibling.kind !== "ok") {
     return {
       kind: "rejected",
-      reason: "canonicalize_failed",
+      reason: sibling.kind === "rejected" ? "foreign_root_path" : sibling.reason,
       rootConversationId,
     };
   }
 
-  let artifactExists = false;
-  try {
-    lstatSync(artifactDir);
-    artifactExists = true;
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      return {
-        kind: "rejected",
-        reason: "canonicalize_failed",
-        rootConversationId,
-      };
-    }
+  const sysGen = verifyNonSymlinkSubpath(sibling.realPath, ".system_generated");
+  if (sysGen.kind === "missing") {
+    return { kind: "empty", reason: "root_no_user_messages" };
   }
-  if (artifactExists) {
-    let realArtifact: string;
-    try {
-      realArtifact = realpathSync(artifactDir);
-    } catch {
-      return {
-        kind: "rejected",
-        reason: "foreign_root_path",
-        rootConversationId,
-      };
-    }
-    if (
-      dirname(realArtifact) !== realParent ||
-      basename(realArtifact) !== conversationId
-    ) {
-      return {
-        kind: "rejected",
-        reason: "foreign_root_path",
-        rootConversationId,
-      };
-    }
-  }
-
-  const siblingPath = join(realParent, rootConversationId);
-  try {
-    lstatSync(siblingPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { kind: "empty", reason: "root_no_user_messages" };
-    }
+  if (sysGen.kind !== "ok") {
     return {
       kind: "rejected",
-      reason: "canonicalize_failed",
-      rootConversationId,
-    };
-  }
-  let realSibling: string;
-  try {
-    realSibling = realpathSync(siblingPath);
-  } catch {
-    return {
-      kind: "rejected",
-      reason: "foreign_root_path",
-      rootConversationId,
-    };
-  }
-  if (
-    dirname(realSibling) !== realParent ||
-    basename(realSibling) !== rootConversationId
-  ) {
-    return {
-      kind: "rejected",
-      reason: "foreign_root_path",
+      reason: sysGen.kind === "rejected" ? "foreign_root_path" : sysGen.reason,
       rootConversationId,
     };
   }
 
-  const logsPath = join(realSibling, ".system_generated", "logs");
-  try {
-    lstatSync(logsPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { kind: "empty", reason: "root_no_user_messages" };
-    }
-    return {
-      kind: "rejected",
-      reason: "canonicalize_failed",
-      rootConversationId,
-    };
+  const logs = verifyNonSymlinkSubpath(sysGen.realPath, "logs");
+  if (logs.kind === "missing") {
+    return { kind: "empty", reason: "root_no_user_messages" };
   }
-  let realLogs: string;
-  try {
-    realLogs = realpathSync(logsPath);
-  } catch {
+  if (logs.kind !== "ok") {
     return {
       kind: "rejected",
-      reason: "foreign_root_path",
-      rootConversationId,
-    };
-  }
-  if (realLogs !== logsPath) {
-    return {
-      kind: "rejected",
-      reason: "foreign_root_path",
+      reason: logs.kind === "rejected" ? "foreign_root_path" : logs.reason,
       rootConversationId,
     };
   }
 
   let realRootTranscript: string | null = null;
   for (const name of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
-    const candidatePath = join(realLogs, name);
-    let candidateExists = false;
-    try {
-      lstatSync(candidatePath);
-      candidateExists = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        return {
-          kind: "rejected",
-          reason: "transcript_stat_failed",
-          rootConversationId,
-        };
-      }
-    }
-    if (!candidateExists) continue;
-    let realCandidate: string;
-    try {
-      realCandidate = realpathSync(candidatePath);
-    } catch {
+    const candidate = verifyNonSymlinkSubpath(logs.realPath, name);
+    if (candidate.kind === "missing") continue;
+    if (candidate.kind !== "ok") {
       return {
         kind: "rejected",
-        reason: "foreign_root_path",
+        reason:
+          candidate.kind === "rejected"
+            ? "foreign_root_path"
+            : "transcript_stat_failed",
         rootConversationId,
       };
     }
-    if (realCandidate !== candidatePath) {
-      return {
-        kind: "rejected",
-        reason: "foreign_root_path",
-        rootConversationId,
-      };
-    }
-    realRootTranscript = realCandidate;
+    realRootTranscript = candidate.realPath;
     break;
   }
 
@@ -674,6 +660,14 @@ export function collectAuthorization(
     };
   }
 
+  if (
+    payload.transcriptPath !== undefined &&
+    payload.transcriptPath !== null &&
+    typeof payload.transcriptPath !== "string"
+  ) {
+    return unavailableResult("agy_transcript", "invalid_transcript_path");
+  }
+
   const transcriptPath = payload.transcriptPath;
   if (typeof transcriptPath === "string" && transcriptPath.length > 0) {
     const conversationId = payload.conversationId;
@@ -685,12 +679,42 @@ export function collectAuthorization(
 
     if (
       typeof conversationId !== "string" ||
-      conversationId.length === 0 ||
+      !isValidSingleSegmentId(conversationId) ||
       typeof artifactDir !== "string" ||
       artifactDir.length === 0 ||
       basename(artifactDir) !== conversationId
     ) {
       return unavailableResult("agy_transcript", "conversation_mismatch");
+    }
+
+    const expectedFullLexical = resolve(
+      artifactDir,
+      ".system_generated",
+      "logs",
+      "transcript_full.jsonl",
+    );
+    const expectedCompactLexical = resolve(
+      artifactDir,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    const resolvedTranscript = resolve(transcriptPath);
+    let transcriptFileName: "transcript_full.jsonl" | "transcript.jsonl";
+    if (resolvedTranscript === expectedFullLexical) {
+      transcriptFileName = "transcript_full.jsonl";
+    } else if (resolvedTranscript === expectedCompactLexical) {
+      transcriptFileName = "transcript.jsonl";
+    } else {
+      // Never fall back to rootConversationId, lastUserInput, or benignAbsence when transcriptPath is outside the owned conversation.
+      return unavailableResult("agy_transcript", "foreign_transcript_path");
+    }
+
+    let realParent: string;
+    try {
+      realParent = realpathSync(dirname(artifactDir));
+    } catch {
+      return unavailableResult("agy_transcript", "canonicalize_failed");
     }
 
     const tryRootFallback = (): {
@@ -699,7 +723,7 @@ export function collectAuthorization(
     } | null => {
       if (autonomousMode === "off") return null;
       const rootRes = collectFromRootConversation(
-        artifactDir,
+        realParent,
         conversationId,
         payload.rootConversationId,
       );
@@ -730,16 +754,14 @@ export function collectAuthorization(
       return null;
     };
 
-    let transcriptPresent = false;
-    try {
-      lstatSync(transcriptPath);
-      transcriptPresent = true;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        return unavailableResult("agy_transcript", "transcript_stat_failed");
-      }
+    const artifactCheck = verifyNonSymlinkSubpath(realParent, conversationId);
+    if (artifactCheck.kind === "rejected") {
+      return unavailableResult("agy_transcript", "foreign_transcript_path");
     }
-    if (!transcriptPresent) {
+    if (artifactCheck.kind === "error") {
+      return unavailableResult("agy_transcript", artifactCheck.reason);
+    }
+    if (artifactCheck.kind === "missing") {
       return (
         tryRootFallback() ??
         lastUserInputEvidence(payload.lastUserInput) ??
@@ -749,34 +771,65 @@ export function collectAuthorization(
       );
     }
 
-    let realArtifact: string;
-    let realTranscript: string;
-    try {
-      realArtifact = realpathSync(artifactDir);
-      realTranscript = realpathSync(transcriptPath);
-    } catch {
-      return unavailableResult("agy_transcript", "canonicalize_failed");
+    const sysGenCheck = verifyNonSymlinkSubpath(
+      artifactCheck.realPath,
+      ".system_generated",
+    );
+    if (sysGenCheck.kind === "rejected") {
+      return unavailableResult("agy_transcript", "foreign_transcript_path");
+    }
+    if (sysGenCheck.kind === "error") {
+      return unavailableResult("agy_transcript", sysGenCheck.reason);
+    }
+    if (sysGenCheck.kind === "missing") {
+      return (
+        tryRootFallback() ??
+        lastUserInputEvidence(payload.lastUserInput) ??
+        unavailableResult("agy_transcript", "transcript_missing", {
+          benignAbsence: true,
+        })
+      );
     }
 
-    const expectedFull = join(
-      realArtifact,
-      ".system_generated",
-      "logs",
-      "transcript_full.jsonl",
-    );
-    const expectedCompact = join(
-      realArtifact,
-      ".system_generated",
-      "logs",
-      "transcript.jsonl",
-    );
-    if (realTranscript !== expectedFull && realTranscript !== expectedCompact) {
-      // Never fall back to rootConversationId or lastUserInput when transcriptPath points outside the owned conversation.
+    const logsCheck = verifyNonSymlinkSubpath(sysGenCheck.realPath, "logs");
+    if (logsCheck.kind === "rejected") {
       return unavailableResult("agy_transcript", "foreign_transcript_path");
+    }
+    if (logsCheck.kind === "error") {
+      return unavailableResult("agy_transcript", logsCheck.reason);
+    }
+    if (logsCheck.kind === "missing") {
+      return (
+        tryRootFallback() ??
+        lastUserInputEvidence(payload.lastUserInput) ??
+        unavailableResult("agy_transcript", "transcript_missing", {
+          benignAbsence: true,
+        })
+      );
+    }
+
+    const fileCheck = verifyNonSymlinkSubpath(
+      logsCheck.realPath,
+      transcriptFileName,
+    );
+    if (fileCheck.kind === "rejected") {
+      return unavailableResult("agy_transcript", "foreign_transcript_path");
+    }
+    if (fileCheck.kind === "error") {
+      return unavailableResult("agy_transcript", "transcript_stat_failed");
+    }
+    if (fileCheck.kind === "missing") {
+      return (
+        tryRootFallback() ??
+        lastUserInputEvidence(payload.lastUserInput) ??
+        unavailableResult("agy_transcript", "transcript_missing", {
+          benignAbsence: true,
+        })
+      );
     }
 
     const scan = readAndScanTranscript(
-      realTranscript,
+      fileCheck.realPath,
       conversationId,
       currentStep,
       "agy_transcript",

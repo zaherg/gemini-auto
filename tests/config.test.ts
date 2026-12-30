@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import {
   DEFAULT_CONFIG,
@@ -124,17 +131,37 @@ describe("config", () => {
 
   test("redacts token-like secrets from errors", () => {
     const raw =
-      "error AIzaSyTestKey1234567890 Bearer abc.def-ghi Basic dXNlcjpwYXNz x-goog-api-key: secret123 ya29.token123 https://alice:hunter2@host.example/api curl -u bob:pw123 API_TOKEN=tokval123 ghp_1234567890abcdef1234 sk-1234567890abcdef1234";
+      'error AIzaSyTestKey1234567890 Bearer abc.def-ghi Basic dXNlcjpwYXNz x-goog-api-key: secret123 x-api-key: apikey456 ya29.token123 https://alice:hunter2@host.example/api curl -u bob:pw123 curl -ucarl:pw456 {"password":"secretpw","access_token":"acctok"} API_TOKEN=tokval123 ghp_1234567890abcdef1234 sk-1234567890abcdef1234 grep -ufoo';
     const redacted = redactSecrets(raw);
     expect(redacted).not.toContain("AIzaSyTestKey");
     expect(redacted).not.toContain("abc.def-ghi");
     expect(redacted).not.toContain("dXNlcjpwYXNz");
     expect(redacted).not.toContain("secret123");
+    expect(redacted).not.toContain("apikey456");
     expect(redacted).not.toContain("ya29.token123");
     expect(redacted).not.toContain("hunter2");
     expect(redacted).not.toContain("pw123");
+    expect(redacted).not.toContain("pw456");
+    expect(redacted).not.toContain("secretpw");
+    expect(redacted).not.toContain("acctok");
     expect(redacted).not.toContain("tokval123");
     expect(redacted).not.toContain("ghp_1234567890");
     expect(redacted).not.toContain("sk-1234567890");
+    expect(redacted).toContain("grep -ufoo");
+
+    const start = performance.now();
+    expect(redactSecrets("a".repeat(20000))).toHaveLength(20000);
+    expect(performance.now() - start).toBeLessThan(50);
+  });
+
+  test("fails closed on broken symlink config instead of loading defaults", () => {
+    const brokenCfg = join(dir, "broken-config.json");
+    symlinkSync(join(dir, "does-not-exist.json"), brokenCfg);
+    expect(() =>
+      loadConfig({
+        GEMINI_AUTO_CONFIG: brokenCfg,
+        GEMINI_AUTO_DATA_DIR: join(dir, "data"),
+      }),
+    ).toThrow("Cannot read config file");
   });
 });

@@ -35,7 +35,7 @@ function summarizeCommand(
   if (tool !== "run_command") return undefined;
   const trimmed = extractCommandLine(args).trim();
   if (!trimmed) return undefined;
-  return redactSecrets(trimmed).slice(0, 200);
+  return redactSecrets(trimmed.slice(0, 1024)).slice(0, 200);
 }
 
 function formatDecisionReason(
@@ -434,7 +434,7 @@ export async function evaluatePreToolUse(
     diagnosticSnapshot:
       loaded.config.diagnosticSnapshot && result.reviewInput && result.rubric
         ? {
-            formattedInput: result.reviewInput.formattedText,
+            formattedInput: redactSecrets(result.reviewInput.formattedText),
             rubric: result.rubric,
           }
         : undefined,

@@ -1,5 +1,9 @@
 import { posix } from "node:path";
-import { extractCommands, tokenizeSimple } from "./shell-parser.js";
+import {
+  extractCommands,
+  stripCommandWrappers,
+  tokenizeSimple,
+} from "./shell-parser.js";
 
 export const DEFAULT_WHITELIST_TOOLS = [
   "read_file",
@@ -21,8 +25,10 @@ export const DEFAULT_WHITELIST_TOOLS = [
 
 const SYSTEM_DIRS = [
   "/etc",
+  "/private/etc",
   "/usr",
   "/var",
+  "/private/var",
   "/bin",
   "/System",
   "/boot",
@@ -39,29 +45,14 @@ const HOME_ROOTS = new Set([
 ]);
 
 const ROOT_WILDCARD_RE = /^\/(?:[*?]|\.\*$|\?+\*?$)/;
-const USER_HOME_ROOT_RE = /^\/(?:Users|home)(?:\/[^/]+)?$/;
-const WRAPPER_CMDS = new Set([
-  "sudo",
-  "command",
-  "env",
-  "doas",
-  "nohup",
-  "time",
-  "nice",
-  "exec",
-  "builtin",
-]);
-const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"]);
-const ENV_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const STANDALONE_REDIR_RE = /^(?:\d*[<>]{1,2}|&>>?)$/;
-const ATTACHED_REDIR_RE = /^(?:\d*[<>]{1,2}|&>>?)\S/;
+const USER_HOME_ROOT_RE = /^\/(?:Users|home)(?:\/[^/]+(?:\/\*)?)?$/;
 
 const BUILTIN_BLACKLIST_PATTERNS: readonly RegExp[] = [
   /\bmkfs(?:\.[a-z0-9]+)?\b/,
   /\bfdisk\b/,
-  /\bdd\s+if=/,
+  /\bdd\b[^\n;&|]*\bif=/,
   /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
-  /(?:^|[;&|\n`$()])\s*chmod\s+(?:-[rwxRWX0-7a-zA-Z]+\s+)*777\s+\//,
+  /(?:^|[;&|\n`$()])[ \t]*chmod[ \t]+(?:(?:-[rwxRWX0-7a-zA-Z]+|--[a-zA-Z-]+)[ \t]+)*0*777[ \t]+\//,
 ];
 
 function normalizeRmTarget(raw: string): string {
@@ -99,36 +90,7 @@ function isDangerousRmTarget(raw: string): string | null {
 
 function checkRmBlacklist(command: string): string | null {
   const tokens = tokenizeSimple(command);
-  let i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i];
-    const base = tok.split("/").pop() ?? tok;
-    if (tok === "!" || tok === "(" || tok === "{" || ENV_TOKEN_RE.test(tok)) {
-      i += 1;
-      continue;
-    }
-    if (STANDALONE_REDIR_RE.test(tok)) {
-      i += 2;
-      continue;
-    }
-    if (ATTACHED_REDIR_RE.test(tok)) {
-      i += 1;
-      continue;
-    }
-    if (WRAPPER_CMDS.has(base)) {
-      i += 1;
-      while (i < tokens.length && tokens[i].startsWith("-")) {
-        const flag = tokens[i];
-        i += 1;
-        if (flag === "--") break;
-        if (base === "sudo" && SUDO_ARG_FLAGS.has(flag) && i < tokens.length) {
-          i += 1;
-        }
-      }
-      continue;
-    }
-    break;
-  }
+  const i = stripCommandWrappers(tokens);
 
   if (i >= tokens.length) return null;
   const cmdBase = tokens[i].split("/").pop() ?? tokens[i];
@@ -178,7 +140,7 @@ export function checkHardBlacklist(
   extraPatterns: readonly RegExp[] = [],
 ): string | null {
   if (command.trim().length === 0) return null;
-  const candidates = [command, ...extractCommands(command)];
+  const candidates = new Set([command, ...extractCommands(command)]);
   const allPatterns = [...BUILTIN_BLACKLIST_PATTERNS, ...extraPatterns];
 
   for (const candidate of candidates) {

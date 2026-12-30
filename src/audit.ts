@@ -1,9 +1,4 @@
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-} from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AuditRecord, Decision } from "./types.js";
 
@@ -37,19 +32,19 @@ export interface ReadLogsOptions {
   now?: Date;
 }
 
-export function readAuditRecords(
+function forEachAuditRecord(
   dataDir: string,
-  options: ReadLogsOptions = {},
-): AuditRecord[] {
-  const days = options.days ?? 30;
-  const now = options.now ?? new Date();
-  const results: AuditRecord[] = [];
-
-  for (let offset = 0; offset < days; offset += 1) {
-    const day = new Date(now.getTime() - offset * 86_400_000);
+  options: {
+    days: number;
+    now: Date;
+    requestId?: string;
+    decision?: Decision;
+  },
+  onRecord: (record: AuditRecord) => boolean | void,
+): void {
+  for (let offset = 0; offset < options.days; offset += 1) {
+    const day = new Date(options.now.getTime() - offset * 86_400_000);
     const filePath = auditLogPath(dataDir, day);
-    if (!existsSync(filePath)) continue;
-
     let content: string;
     try {
       content = readFileSync(filePath, "utf8");
@@ -61,6 +56,8 @@ export function readAuditRecords(
     for (let i = lines.length - 1; i >= 0; i -= 1) {
       const line = lines[i].trim();
       if (!line) continue;
+      if (options.requestId && !line.includes(options.requestId)) continue;
+      if (options.decision && !line.includes(options.decision)) continue;
       let record: AuditRecord;
       try {
         record = JSON.parse(line) as AuditRecord;
@@ -73,13 +70,33 @@ export function readAuditRecords(
       if (options.decision && record.decision !== options.decision) {
         continue;
       }
-      results.push(record);
-      if (options.limit !== undefined && results.length >= options.limit) {
-        return results;
+      if (onRecord(record) === false) {
+        return;
       }
     }
   }
+}
 
+export function readAuditRecords(
+  dataDir: string,
+  options: ReadLogsOptions = {},
+): AuditRecord[] {
+  const results: AuditRecord[] = [];
+  forEachAuditRecord(
+    dataDir,
+    {
+      days: options.days ?? 30,
+      now: options.now ?? new Date(),
+      requestId: options.requestId,
+      decision: options.decision,
+    },
+    (record) => {
+      results.push(record);
+      if (options.limit !== undefined && results.length >= options.limit) {
+        return false;
+      }
+    },
+  );
   return results;
 }
 
@@ -105,13 +122,8 @@ const BUCKET_DEFS = [
   { period: "30d", windowMs: 30 * 24 * 60 * 60_000 },
 ] as const;
 
-export function aggregateStats(
-  records: AuditRecord[],
-  now: Date = new Date(),
-): StatsBucket[] {
-  const nowMs = now.getTime();
-  const maxTs = nowMs + 60_000;
-  const buckets: StatsBucket[] = BUCKET_DEFS.map(({ period, windowMs }) => ({
+function createEmptyBuckets(): StatsBucket[] {
+  return BUCKET_DEFS.map(({ period, windowMs }) => ({
     period,
     windowMs,
     total: 0,
@@ -125,42 +137,68 @@ export function aggregateStats(
     totalMs: 0,
     avgMs: 0,
   }));
-  const cutoffs = BUCKET_DEFS.map(({ windowMs }) => nowMs - windowMs);
+}
 
-  for (const record of records) {
-    const ts = Date.parse(record.timestamp);
-    if (!Number.isFinite(ts) || ts > maxTs) continue;
-    for (let i = 0; i < buckets.length; i += 1) {
-      if (ts < cutoffs[i]) continue;
-      const bucket = buckets[i];
-      bucket.total += 1;
-      if (record.decision === "allow") bucket.allow += 1;
-      else if (record.decision === "ask") bucket.ask += 1;
-      else if (record.decision === "force_ask") bucket.forceAsk += 1;
-      else if (record.decision === "deny") bucket.deny += 1;
+function accumulateRecord(
+  buckets: StatsBucket[],
+  cutoffs: number[],
+  maxTs: number,
+  record: AuditRecord,
+): void {
+  const ts = Date.parse(record.timestamp);
+  if (!Number.isFinite(ts) || ts > maxTs) return;
+  for (let i = 0; i < buckets.length; i += 1) {
+    if (ts < cutoffs[i]) continue;
+    const bucket = buckets[i];
+    bucket.total += 1;
+    if (record.decision === "allow") bucket.allow += 1;
+    else if (record.decision === "ask") bucket.ask += 1;
+    else if (record.decision === "force_ask") bucket.forceAsk += 1;
+    else if (record.decision === "deny") bucket.deny += 1;
 
-      if (record.stage === "reviewer") {
-        bucket.reviewed += 1;
-        if (typeof record.inputTokens === "number") {
-          bucket.inputTokens += record.inputTokens;
-        }
-        if (typeof record.outputTokens === "number") {
-          bucket.outputTokens += record.outputTokens;
-        }
+    if (record.stage === "reviewer") {
+      bucket.reviewed += 1;
+      if (typeof record.inputTokens === "number") {
+        bucket.inputTokens += record.inputTokens;
       }
-      if (typeof record.durationMs === "number" && Number.isFinite(record.durationMs)) {
-        bucket.totalMs += record.durationMs;
+      if (typeof record.outputTokens === "number") {
+        bucket.outputTokens += record.outputTokens;
       }
     }
+    if (typeof record.durationMs === "number" && Number.isFinite(record.durationMs)) {
+      bucket.totalMs += record.durationMs;
+    }
   }
+}
 
+function finalizeBuckets(buckets: StatsBucket[]): StatsBucket[] {
   for (const bucket of buckets) {
     bucket.avgMs = bucket.total > 0 ? bucket.totalMs / bucket.total : 0;
   }
   return buckets;
 }
 
+export function aggregateStats(
+  records: AuditRecord[],
+  now: Date = new Date(),
+): StatsBucket[] {
+  const nowMs = now.getTime();
+  const maxTs = nowMs + 60_000;
+  const buckets = createEmptyBuckets();
+  const cutoffs = BUCKET_DEFS.map(({ windowMs }) => nowMs - windowMs);
+  for (const record of records) {
+    accumulateRecord(buckets, cutoffs, maxTs, record);
+  }
+  return finalizeBuckets(buckets);
+}
+
 export function loadStats(dataDir: string, now: Date = new Date()): StatsBucket[] {
-  const records = readAuditRecords(dataDir, { days: 30, now });
-  return aggregateStats(records, now);
+  const nowMs = now.getTime();
+  const maxTs = nowMs + 60_000;
+  const buckets = createEmptyBuckets();
+  const cutoffs = BUCKET_DEFS.map(({ windowMs }) => nowMs - windowMs);
+  forEachAuditRecord(dataDir, { days: 30, now }, (record) => {
+    accumulateRecord(buckets, cutoffs, maxTs, record);
+  });
+  return finalizeBuckets(buckets);
 }

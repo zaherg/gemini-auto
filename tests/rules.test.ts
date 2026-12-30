@@ -58,10 +58,33 @@ describe("rules", () => {
       ":(){ :|:& };:",
       "chmod -R 777 /",
       "chmod 777 /etc",
+      "echo ok # '\nrm -rf /",
+      "echo ok # \\\nrm -rf /",
+      "bash -ce 'rm -rf /'",
+      "bash -o errexit -c 'rm -rf /'",
+      "bash +e -c 'rm -rf /'",
+      "bash -c -- 'rm -rf /'",
+      "env -u FOO rm -rf /",
+      'env -S "rm -rf /"',
+      "nice -n 10 rm -rf /",
+      "doas -u root rm -rf /",
+      "exec -a x rm -rf /",
+      "sudo -nu root rm -rf /",
+      "rm -rf /Users/alice/*",
+      "rm -rf /home/alice/*",
+      "rm -rf /private/etc",
+      "rm -rf /private/var",
+      "dd of=/dev/sda if=/dev/zero",
+      "chmod -R 0777 /",
+      "chmod --recursive 777 /",
     ];
     for (const cmd of blocked) {
       expect(checkHardBlacklist(cmd)).not.toBeNull();
     }
+
+    const start = performance.now();
+    expect(checkHardBlacklist(`${"\n".repeat(20000)}x; chmod 777 /`)).not.toBeNull();
+    expect(performance.now() - start).toBeLessThan(200);
   });
 
   test("allows ordinary development commands and scoped temp cleanup", () => {

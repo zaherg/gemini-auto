@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DEFAULT_WHITELIST_TOOLS } from "./rules.js";
@@ -76,20 +82,31 @@ function cloneDefaultConfig(): GeminiAutoConfig {
 }
 
 export function redactSecrets(text: string): string {
-  return text
+  let out = text
     .replace(/AIza[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]")
     .replace(/ya29\.[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
     .replace(/(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/g, "[REDACTED_TOKEN]")
     .replace(/github_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED_TOKEN]")
     .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, "[REDACTED_KEY]")
     .replace(/((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
-    .replace(/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]")
-    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@")
+    .replace(/(x-(?:goog-)?api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]")
     .replace(/((?:^|\s)(?:-u|--user)(?:\s+|=))(?:"[^"]*"|'[^']*'|\S+)/g, "$1[REDACTED]")
+    .replace(/((?:^|\s)-u)(?=[^\s:]+:)[^\s]+/g, "$1[REDACTED]")
+    .replace(
+      /("(?:api_?key|secret|token|access_token|refresh_token|password|passwd)"\s*:\s*")[^"]+(")/gi,
+      "$1[REDACTED]$2",
+    )
     .replace(
       /\b([A-Za-z_][A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi,
       "$1[REDACTED]",
     );
+  if (out.includes("://")) {
+    out = out.replace(
+      /(^|[\s"'=(])([a-z][a-z0-9+.-]{0,31}:\/\/)([^/\s:@]+):([^/\s@]+)@/gi,
+      "$1$2[REDACTED]@",
+    );
+  }
+  return out;
 }
 
 function assertAllowedKeys(
@@ -347,14 +364,32 @@ export function parseConfigObject(raw: unknown): GeminiAutoConfig {
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): LoadedConfig {
   const configPath = resolveConfigPath(env);
   const dataDir = resolveDataDir(env);
-  const configFileExists = existsSync(configPath);
+  let configFileExists = false;
+  try {
+    lstatSync(configPath);
+    configFileExists = true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new Error(
+        `Cannot access config file ${configPath}: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
+  }
 
   let config = cloneDefaultConfig();
 
   if (configFileExists) {
+    let rawText: string;
+    try {
+      rawText = readFileSync(configPath, "utf8");
+    } catch (err) {
+      throw new Error(
+        `Cannot read config file ${configPath}: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+      );
+    }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(readFileSync(configPath, "utf8")) as unknown;
+      parsed = JSON.parse(rawText) as unknown;
     } catch (err) {
       throw new Error(
         `Invalid JSON in config file ${configPath}: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { aggregateStats, readAuditRecords } from "../src/audit.js";
@@ -442,5 +443,51 @@ describe("pipeline", () => {
     );
     expect(nextOut.decision).toBe("deny");
     expect(nextOut.reason).toContain("Circuit breaker tripped");
+  });
+
+  test("redacts diagnosticSnapshot and fails closed on corrupted breaker state", async () => {
+    const cfgPath = join(dir, "snap-config.json");
+    writeFileSync(cfgPath, JSON.stringify({ diagnosticSnapshot: true }), "utf8");
+    const snapOut = await evaluatePreToolUse(
+      JSON.stringify({
+        conversationId: "c-snap",
+        lastUserInput: "Run curl",
+        toolCall: {
+          name: "run_command",
+          args: {
+            CommandLine:
+              "curl -ubob:supersecret https://example.com -H 'x-api-key: key12345'",
+          },
+        },
+      }),
+      {
+        env: { ...env, GEMINI_AUTO_CONFIG: cfgPath },
+        runner: staticRunner(makeDecisionJson({})),
+      },
+    );
+    expect(snapOut.decision).toBe("allow");
+    const snapLog = readAuditRecords(join(dir, "data")).find(
+      (r) => r.conversationId === "c-snap",
+    );
+    expect(snapLog?.diagnosticSnapshot?.formattedInput).not.toContain("supersecret");
+    expect(snapLog?.diagnosticSnapshot?.formattedInput).not.toContain("key12345");
+
+    const stateDir = join(dir, "data", "state");
+    mkdirSync(stateDir, { recursive: true });
+    const hash = createHash("sha256").update("c-corrupt").digest("hex");
+    writeFileSync(join(stateDir, `cb_${hash}.json`), "{not-json", "utf8");
+    const corruptOut = await evaluatePreToolUse(
+      JSON.stringify({
+        conversationId: "c-corrupt",
+        lastUserInput: "Run tests",
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      }),
+      { env, runner: staticRunner(makeDecisionJson({})) },
+    );
+    expect(corruptOut.decision).toBe("deny");
+    const corruptLog = readAuditRecords(join(dir, "data")).find(
+      (r) => r.conversationId === "c-corrupt",
+    );
+    expect(corruptLog?.stage).toBe("state_error");
   });
 });

@@ -88,6 +88,40 @@ describe("extractCommands", () => {
     );
     expect(extractCommands("bash -c 'rm -rf /'")).toContain("rm -rf /");
   });
+
+  test("handles comments with quotes or trailing backslashes without desyncing", () => {
+    expect(extractCommands("echo ok # '\nrm -rf /")).toEqual([
+      "echo ok",
+      "rm -rf /",
+    ]);
+    expect(extractCommands("echo ok # \\\nrm -rf /")).toEqual([
+      "echo ok",
+      "rm -rf /",
+    ]);
+    expect(extractCommands('echo $# "a # not comment"')).toEqual([
+      'echo $# "a # not comment"',
+    ]);
+  });
+
+  test("unwraps combined shell flags, -o/+o, --, and env -S inline commands", () => {
+    expect(extractCommands("bash -ce 'rm -rf /'")).toContain("rm -rf /");
+    expect(extractCommands("bash -o errexit -c 'rm -rf /'")).toContain("rm -rf /");
+    expect(extractCommands("bash +e -c 'rm -rf /'")).toContain("rm -rf /");
+    expect(extractCommands("bash -c -- 'rm -rf /'")).toContain("rm -rf /");
+    expect(extractCommands('env -S "rm -rf /"')).toContain("rm -rf /");
+  });
+
+  test("stays linear on large unclosed delimiters and deep nested wrappers", () => {
+    const start1 = performance.now();
+    expect(extractCommands(`${"(".repeat(20000)}; mkfs`)).toContain("mkfs");
+    expect(performance.now() - start1).toBeLessThan(200);
+
+    const start2 = performance.now();
+    expect(extractCommands(`${"(".repeat(10000)}mkfs${")".repeat(10000)}`)).toEqual([
+      "mkfs",
+    ]);
+    expect(performance.now() - start2).toBeLessThan(200);
+  });
 });
 
 describe("buildPermissionOverrides", () => {
