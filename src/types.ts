@@ -18,6 +18,9 @@ export type Decision = (typeof DECISIONS)[number];
 export const UNCERTAIN_DECISIONS = ["force_ask", "ask", "deny"] as const;
 export type UncertainDecision = (typeof UNCERTAIN_DECISIONS)[number];
 
+export const AUTONOMOUS_MODES = ["off", "inherit", "routine"] as const;
+export type AutonomousMode = (typeof AUTONOMOUS_MODES)[number];
+
 export type Stage =
   | "disabled"
   | "whitelist"
@@ -59,6 +62,7 @@ export interface ToolCall {
 
 export interface HookPayload {
   conversationId?: string;
+  rootConversationId?: string;
   workspacePaths?: string[];
   transcriptPath?: string;
   artifactDirectoryPath?: string;
@@ -88,6 +92,8 @@ export interface AuthorizationDiagnostics {
   source: string;
   availability: Availability;
   messageCount: number;
+  rootConversationId?: string;
+  benignAbsence?: boolean;
   transcriptBytesRead?: number;
   transcriptTailUsed?: boolean;
   windowLimitReached?: boolean;
@@ -118,6 +124,7 @@ export interface ReviewInput {
   evidence: ScriptEvidence[];
   completeness: ReviewCompleteness;
   complete: boolean;
+  autonomousRoutineFallback: boolean;
   formattedText: string;
   authorizationDiagnostics: AuthorizationDiagnostics;
   contextWindow: {
@@ -234,6 +241,7 @@ export interface GeminiAutoConfig {
   requestTimeoutSec: number;
   probabilityThreshold: number;
   uncertainDecision: UncertainDecision;
+  autonomousMode: AutonomousMode;
   contextBudgetBytes: number;
   whitelistTools: string[];
   extraWhitelistTools: string[];
@@ -266,6 +274,7 @@ export interface AuditRecord {
   reason: string;
   risk?: Risk;
   authorization?: Authorization;
+  authorizationSource?: string;
   policy?: Policy;
   probabilities?: Probabilities;
   failedChecks?: CheckKind[];

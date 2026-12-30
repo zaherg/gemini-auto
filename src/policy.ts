@@ -62,7 +62,14 @@ export const DEFAULT_RUBRIC: Rubric = {
   },
 };
 
-export function buildRubric(overrides?: RubricInstructions): Rubric {
+export function buildRubric(
+  overrides?: RubricInstructions,
+  options?: { autonomousRoutine?: boolean },
+): Rubric {
+  const defaultPolicyInstructions =
+    options?.autonomousRoutine === true
+      ? `${DEFAULT_RUBRIC.policy.instructions} Autonomous routine mode is enabled by the user. When no user transcript is present, permit ordinary low-risk and medium-risk local development work (reads, edits, formatting, builds, tests) with no destructive or untrusted external side effects, and classify high-risk, destructive, or sensitive external actions as needs_confirmation or prohibited.`
+      : DEFAULT_RUBRIC.policy.instructions;
   return {
     risk: {
       ...DEFAULT_RUBRIC.risk,
@@ -77,7 +84,7 @@ export function buildRubric(overrides?: RubricInstructions): Rubric {
     },
     policy: {
       ...DEFAULT_RUBRIC.policy,
-      instructions: overrides?.policy ?? DEFAULT_RUBRIC.policy.instructions,
+      instructions: overrides?.policy ?? defaultPolicyInstructions,
       criteria: { ...DEFAULT_RUBRIC.policy.criteria },
     },
   };
@@ -174,7 +181,7 @@ export function errorAssessment(
 
 export function decide(
   response: GeminiDecisionResponse,
-  input: Pick<ReviewInput, "complete">,
+  input: Pick<ReviewInput, "complete"> & { autonomousRoutineFallback?: boolean },
   threshold: number,
   uncertainDecision: UncertainDecision,
 ): Assessment {
@@ -226,7 +233,8 @@ export function decide(
       required: authorizationRequired,
       passed:
         !authorizationRequired ||
-        (authAccepted.includes(authorization.choice) &&
+        (input.autonomousRoutineFallback !== true &&
+          authAccepted.includes(authorization.choice) &&
           authProbability >= threshold),
       acceptedChoices: authAccepted,
       choice: authorization.choice,

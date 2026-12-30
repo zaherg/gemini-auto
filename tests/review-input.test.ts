@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildReviewInput, inspectScripts } from "../src/review-input.js";
 
@@ -172,5 +172,104 @@ describe("review-input", () => {
     );
     expect(input.completeness.action).toBe("incomplete");
     expect(input.complete).toBe(false);
+  });
+
+  test("enables autonomousRoutineFallback only on benign missing auth in routine mode", () => {
+    const routineMissing = buildReviewInput(
+      {
+        cwd: dir,
+        workspacePaths: [dir],
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: false, autonomousMode: "routine" },
+    );
+    expect(routineMissing.autonomousRoutineFallback).toBe(true);
+    expect(routineMissing.complete).toBe(true);
+    expect(routineMissing.formattedText).toContain("Autonomous Mode: routine");
+
+    for (const mode of ["inherit", "off"] as const) {
+      const nonRoutine = buildReviewInput(
+        {
+          cwd: dir,
+          workspacePaths: [dir],
+          toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+        },
+        { contextBudgetBytes: 24576, inspectFiles: false, autonomousMode: mode },
+      );
+      expect(nonRoutine.autonomousRoutineFallback).toBe(false);
+      expect(nonRoutine.complete).toBe(false);
+      expect(nonRoutine.formattedText).not.toContain("Autonomous Mode:");
+    }
+
+    // Security rejections never activate autonomousRoutineFallback.
+    const mismatch = buildReviewInput(
+      {
+        conversationId: "conv-a",
+        artifactDirectoryPath: join(dir, "conv-b"),
+        transcriptPath: join(dir, "conv-b", ".system_generated", "logs", "transcript_full.jsonl"),
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: false, autonomousMode: "routine" },
+    );
+    expect(mismatch.autonomousRoutineFallback).toBe(false);
+    expect(mismatch.complete).toBe(false);
+
+    const foreignTarget = join(dir, "other", ".system_generated", "logs", "transcript_full.jsonl");
+    mkdirSync(join(dir, "other", ".system_generated", "logs"), { recursive: true });
+    writeFileSync(foreignTarget, "{}\n", "utf8");
+    const ownedDir = join(dir, "owned");
+    mkdirSync(join(ownedDir, ".system_generated", "logs"), { recursive: true });
+    const symTranscript = join(ownedDir, ".system_generated", "logs", "transcript_full.jsonl");
+    symlinkSync(foreignTarget, symTranscript);
+    const foreign = buildReviewInput(
+      {
+        conversationId: "owned",
+        artifactDirectoryPath: ownedDir,
+        transcriptPath: symTranscript,
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: false, autonomousMode: "routine" },
+    );
+    expect(foreign.autonomousRoutineFallback).toBe(false);
+    expect(foreign.complete).toBe(false);
+
+    const badLogs = join(dir, "bad", ".system_generated", "logs");
+    mkdirSync(badLogs, { recursive: true });
+    const badTranscript = join(badLogs, "transcript_full.jsonl");
+    writeFileSync(badTranscript, "{broken\n", "utf8");
+    const malformed = buildReviewInput(
+      {
+        conversationId: "bad",
+        artifactDirectoryPath: join(dir, "bad"),
+        transcriptPath: badTranscript,
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: false, autonomousMode: "routine" },
+    );
+    expect(malformed.autonomousRoutineFallback).toBe(false);
+    expect(malformed.complete).toBe(false);
+
+    // Incomplete action or missing script still fails completeness in routine mode.
+    const hugeArgs = buildReviewInput(
+      {
+        cwd: dir,
+        workspacePaths: [dir],
+        toolCall: { name: "write_file", args: { Path: "a.txt", Content: "z".repeat(20 * 1024) } },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: false, autonomousMode: "routine" },
+    );
+    expect(hugeArgs.autonomousRoutineFallback).toBe(true);
+    expect(hugeArgs.complete).toBe(false);
+
+    const missingScript = buildReviewInput(
+      {
+        cwd: dir,
+        workspacePaths: [dir],
+        toolCall: { name: "run_command", args: { CommandLine: "bash missing.sh" } },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: true, autonomousMode: "routine" },
+    );
+    expect(missingScript.autonomousRoutineFallback).toBe(true);
+    expect(missingScript.complete).toBe(false);
   });
 });

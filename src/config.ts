@@ -3,8 +3,10 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { DEFAULT_WHITELIST_TOOLS } from "./rules.js";
 import {
+  AUTONOMOUS_MODES,
   UNCERTAIN_DECISIONS,
   isPlainObject,
+  type AutonomousMode,
   type CircuitBreakerConfig,
   type GeminiAutoConfig,
   type LoadedConfig,
@@ -21,6 +23,7 @@ const ROOT_KEYS = new Set([
   "requestTimeoutSec",
   "probabilityThreshold",
   "uncertainDecision",
+  "autonomousMode",
   "contextBudgetBytes",
   "whitelistTools",
   "extraWhitelistTools",
@@ -46,6 +49,7 @@ export const DEFAULT_CONFIG: GeminiAutoConfig = {
   requestTimeoutSec: 20,
   probabilityThreshold: 0.55,
   uncertainDecision: "force_ask",
+  autonomousMode: "inherit",
   contextBudgetBytes: 24576,
   whitelistTools: [...DEFAULT_WHITELIST_TOOLS],
   extraWhitelistTools: [],
@@ -155,6 +159,16 @@ function parseUncertainDecision(raw: unknown, label: string): UncertainDecision 
   throw new Error(
     `${label} must be one of: ${UNCERTAIN_DECISIONS.join(", ")}`,
   );
+}
+
+function parseAutonomousMode(raw: unknown, label: string): AutonomousMode {
+  if (
+    typeof raw === "string" &&
+    (AUTONOMOUS_MODES as readonly string[]).includes(raw)
+  ) {
+    return raw as AutonomousMode;
+  }
+  throw new Error(`${label} must be one of: ${AUTONOMOUS_MODES.join(", ")}`);
 }
 
 export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string {
@@ -286,6 +300,12 @@ export function parseConfigObject(raw: unknown): GeminiAutoConfig {
       "Config 'uncertainDecision'",
     );
   }
+  if (raw.autonomousMode !== undefined) {
+    cfg.autonomousMode = parseAutonomousMode(
+      raw.autonomousMode,
+      "Config 'autonomousMode'",
+    );
+  }
   if (raw.contextBudgetBytes !== undefined) {
     cfg.contextBudgetBytes = assertPositiveInt(
       raw.contextBudgetBytes,
@@ -387,6 +407,16 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): LoadedConfig {
     );
     envOverrides.push("GEMINI_AUTO_UNCERTAIN_DECISION");
   }
+  if (
+    env.GEMINI_AUTO_AUTONOMOUS_MODE !== undefined &&
+    env.GEMINI_AUTO_AUTONOMOUS_MODE.trim() !== ""
+  ) {
+    config.autonomousMode = parseAutonomousMode(
+      env.GEMINI_AUTO_AUTONOMOUS_MODE.trim(),
+      "Env GEMINI_AUTO_AUTONOMOUS_MODE",
+    );
+    envOverrides.push("GEMINI_AUTO_AUTONOMOUS_MODE");
+  }
 
   const compiledBlacklist: RegExp[] = [];
   for (const pattern of config.blacklistPatterns) {
@@ -422,6 +452,7 @@ export function createStarterConfigJson(): string {
     requestTimeoutSec: DEFAULT_CONFIG.requestTimeoutSec,
     probabilityThreshold: DEFAULT_CONFIG.probabilityThreshold,
     uncertainDecision: DEFAULT_CONFIG.uncertainDecision,
+    autonomousMode: DEFAULT_CONFIG.autonomousMode,
     extraWhitelistTools: [],
     blacklistPatterns: [],
     circuitBreaker: DEFAULT_CONFIG.circuitBreaker,

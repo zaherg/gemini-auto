@@ -12,7 +12,7 @@ Each `PreToolUse` hook call passes through four stages in order:
 
 1. **Whitelist check.** Known read-only and workflow tools are approved locally without calling the model.
 2. **Blacklist check.** Commands are split across shell operators and substitutions, and destructive patterns such as wiping `/`, deleting `.git`, or running `mkfs` are denied immediately.
-3. **Authorization and circuit breaker.** Trusted user messages are read from the conversation transcript, with a fallback to `lastUserInput` when the transcript does not exist yet. A per-conversation circuit breaker denies further reviewed actions after repeated denials until a new user message arrives.
+3. **Authorization and circuit breaker.** Trusted user messages are read from the conversation transcript. By default (`autonomousMode` set to `inherit`), subagents and `/swarm` workers with no direct user messages inherit trusted user messages from the sibling `rootConversationId` transcript before falling back to `lastUserInput`. Set `autonomousMode` to `routine` to let standalone workers proceed on low-risk and medium-risk local actions without a user transcript. A per-conversation circuit breaker denies further reviewed actions after repeated denials until a new user message arrives.
 4. **Gemini decision review.** Remaining tool calls are sent to `gemini-api decide` with a three-question rubric covering risk, authorization, and policy. Clear low-risk or authorized actions are allowed, prohibited or critical actions are denied, and uncertain cases return `force_ask` so you can confirm manually.
 
 ## Requirements
@@ -82,6 +82,7 @@ Unknown configuration keys fail closed with a configuration error.
 | `requestTimeoutSec` | `20` | Timeout in seconds, integer from `1` to `28`. |
 | `probabilityThreshold` | `0.55` | Minimum calibrated probability required for approval, from `0` to `1`. |
 | `uncertainDecision` | `force_ask` | Outcome for incomplete evidence, threshold misses, or reviewer errors (`force_ask`, `ask`, or `deny`). |
+| `autonomousMode` | `inherit` | Handling when a worker has no direct user messages. `off` checks only the current conversation and `lastUserInput`. `inherit` reads trusted user messages from the verified sibling `rootConversationId` transcript first. `routine` also allows low-risk and medium-risk local actions without a user transcript while blocking high-risk auto-approval. |
 | `contextBudgetBytes` | `24576` | Maximum formatted review input size in bytes, at least `1024`. Oldest prior user messages drop first. |
 | `whitelistTools` | Built-in list | Replaces the default read-only and workflow tool allowlist. |
 | `extraWhitelistTools` | `[]` | Appends additional whitelisted tool names. |
@@ -97,6 +98,7 @@ Example `~/.config/gemini-auto/config.json`:
 	"model": "gemini-decision-2",
 	"probabilityThreshold": 0.55,
 	"uncertainDecision": "force_ask",
+	"autonomousMode": "inherit",
 	"extraWhitelistTools": [],
 	"blacklistPatterns": []
 }
@@ -110,6 +112,7 @@ Environment variables override values from `config.json`:
 - `GEMINI_AUTO_TIMEOUT`
 - `GEMINI_AUTO_THRESHOLD`
 - `GEMINI_AUTO_UNCERTAIN_DECISION`
+- `GEMINI_AUTO_AUTONOMOUS_MODE`
 
 ## Develop from source
 

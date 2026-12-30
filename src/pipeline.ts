@@ -121,6 +121,7 @@ export async function evaluateActionCore(params: {
       contextBudgetBytes: loaded.config.contextBudgetBytes,
       inspectFiles: params.inspectFiles,
       allowPayloadAuthorization: params.allowPayloadAuthorization,
+      autonomousMode: loaded.config.autonomousMode,
     },
   );
 
@@ -131,7 +132,9 @@ export async function evaluateActionCore(params: {
     }
   }
 
-  const rubric = buildRubric(loaded.config.instructions);
+  const rubric = buildRubric(loaded.config.instructions, {
+    autonomousRoutine: reviewInput.autonomousRoutineFallback,
+  });
   const threshold =
     params.thresholdOverride ?? loaded.config.probabilityThreshold;
 
@@ -207,6 +210,7 @@ export async function evaluatePreToolUse(
     detail: string,
     extra: {
       assessment?: Assessment;
+      authorizationSource?: string;
       error?: string;
       diagnosticSnapshot?: AuditRecord["diagnosticSnapshot"];
       permissionOverrides?: string[];
@@ -228,6 +232,7 @@ export async function evaluatePreToolUse(
         reason: redactSecrets(reason),
         risk: a?.risk,
         authorization: a?.authorization,
+        authorizationSource: extra.authorizationSource,
         policy: a?.policy,
         probabilities: a?.probabilities,
         failedChecks: a?.failedChecks,
@@ -374,7 +379,10 @@ export async function evaluatePreToolUse(
       try {
         const { auth } = collectAuthorization(
           { ...payload, toolCall: { name: tool, args } },
-          { allowPayloadAuthorization: false },
+          {
+            allowPayloadAuthorization: false,
+            autonomousMode: loaded.config.autonomousMode,
+          },
         );
         const epoch = computeAuthorizationEpoch(auth);
         await withBreakerLock(loaded.dataDir, conversationId, (state) => {
@@ -417,6 +425,11 @@ export async function evaluatePreToolUse(
 
   return finish(result.stage, result.decision, result.detail, {
     assessment: result.assessment,
+    authorizationSource: result.reviewInput
+      ? result.reviewInput.autonomousRoutineFallback
+        ? "autonomous_routine"
+        : result.reviewInput.authorizationDiagnostics.source
+      : undefined,
     error: result.rawError,
     diagnosticSnapshot:
       loaded.config.diagnosticSnapshot && result.reviewInput && result.rubric

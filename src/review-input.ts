@@ -10,6 +10,7 @@ import {
 import type {
   ActionCompleteness,
   AuthorizationEvidence,
+  AutonomousMode,
   HookPayload,
   ReviewCompleteness,
   ReviewInput,
@@ -267,6 +268,7 @@ export function formatReviewInputText(params: {
   workspaces: string[];
   cwd?: string;
   authorization: AuthorizationEvidence;
+  autonomousRoutineFallback?: boolean;
   evidence: ScriptEvidence[];
   completeness: ReviewCompleteness;
 }): string {
@@ -322,6 +324,11 @@ export function formatReviewInputText(params: {
   lines.push("");
   lines.push("User Authorization Evidence (trusted user-origin messages only):");
   lines.push(`- Availability: ${params.authorization.availability}`);
+  if (params.autonomousRoutineFallback) {
+    lines.push(
+      "- Autonomous Mode: routine (user enabled autonomousMode=routine to allow routine low/medium-risk local work without a direct user transcript; high-risk, destructive, sensitive external, or prohibited actions still require confirmation or denial)",
+    );
+  }
   if (params.authorization.latest_user_message) {
     lines.push(
       `- Latest user message: ${params.authorization.latest_user_message.text}`,
@@ -354,10 +361,15 @@ export function formatReviewInputText(params: {
   return lines.join("\n");
 }
 
-export function isReviewInputComplete(completeness: ReviewCompleteness): boolean {
+export function isReviewInputComplete(
+  completeness: ReviewCompleteness,
+  allowMissingAuthorization = false,
+): boolean {
   return (
     completeness.action === "complete" &&
-    completeness.authorization === "available" &&
+    (completeness.authorization === "available" ||
+      (allowMissingAuthorization &&
+        completeness.authorization === "unavailable")) &&
     (completeness.scripts === "not_inspected" ||
       completeness.scripts === "complete")
   );
@@ -370,6 +382,7 @@ export function buildReviewInput(
     contextBudgetBytes: number;
     inspectFiles?: boolean;
     allowPayloadAuthorization?: boolean;
+    autonomousMode?: AutonomousMode;
   },
 ): ReviewInput {
   const requestId = options.requestId ?? randomUUID();
@@ -387,12 +400,17 @@ export function buildReviewInput(
 
   const { auth, diagnostics } = collectAuthorization(payload, {
     allowPayloadAuthorization: options.allowPayloadAuthorization,
+    autonomousMode: options.autonomousMode,
   });
   const workingAuth: AuthorizationEvidence = {
     availability: auth.availability,
     latest_user_message: auth.latest_user_message,
     relevant_prior_messages: [...auth.relevant_prior_messages],
   };
+  const autonomousRoutineFallback =
+    options.autonomousMode === "routine" &&
+    workingAuth.availability === "unavailable" &&
+    diagnostics.benignAbsence === true;
 
   const inspectFiles = options.inspectFiles ?? true;
   const cmdLine = extractCommandLine(args);
@@ -429,6 +447,7 @@ export function buildReviewInput(
     workspaces,
     cwd,
     authorization: workingAuth,
+    autonomousRoutineFallback,
     evidence,
     completeness,
   });
@@ -448,6 +467,7 @@ export function buildReviewInput(
       workspaces,
       cwd,
       authorization: workingAuth,
+      autonomousRoutineFallback,
       evidence,
       completeness,
     });
@@ -463,7 +483,8 @@ export function buildReviewInput(
     authorization: workingAuth,
     evidence,
     completeness,
-    complete: isReviewInputComplete(completeness),
+    complete: isReviewInputComplete(completeness, autonomousRoutineFallback),
+    autonomousRoutineFallback,
     formattedText,
     authorizationDiagnostics: diagnostics,
     contextWindow: {

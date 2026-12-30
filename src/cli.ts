@@ -87,6 +87,7 @@ async function runDoctor(args: string[], env: NodeJS.ProcessEnv): Promise<number
       requestTimeoutSec: loaded.config.requestTimeoutSec,
       probabilityThreshold: loaded.config.probabilityThreshold,
       uncertainDecision: loaded.config.uncertainDecision,
+      autonomousMode: loaded.config.autonomousMode,
       contextBudgetBytes: loaded.config.contextBudgetBytes,
       circuitBreaker: loaded.config.circuitBreaker,
       envOverrides: loaded.envOverrides,
@@ -244,6 +245,7 @@ function runConfig(args: string[], env: NodeJS.ProcessEnv): number {
     `Probability threshold: ${loaded.config.probabilityThreshold}\n`,
   );
   process.stdout.write(`Uncertain decision: ${loaded.config.uncertainDecision}\n`);
+  process.stdout.write(`Autonomous mode: ${loaded.config.autonomousMode}\n`);
   process.stdout.write(
     `Context budget: ${loaded.config.contextBudgetBytes} bytes\n`,
   );

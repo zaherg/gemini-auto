@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { decide } from "../src/policy.js";
+import { buildRubric, decide, DEFAULT_RUBRIC } from "../src/policy.js";
 import type {
   Authorization,
   GeminiDecisionResponse,
@@ -145,5 +145,55 @@ describe("decide policy", () => {
     expect(decide(res, { complete: true }, -0.1, "force_ask").decision).toBe(
       "deny",
     );
+  });
+
+  test("autonomousRoutineFallback allows low/medium permitted actions, blocks high-risk, and denies critical/prohibited", () => {
+    const low = makeResponse({
+      riskChoice: "low",
+      authChoice: "unknown",
+      policyChoice: "permitted",
+    });
+    expect(
+      decide(low, { complete: true, autonomousRoutineFallback: true }, 0.55, "force_ask").decision,
+    ).toBe("allow");
+
+    const highEvenWithAuth = makeResponse({
+      riskChoice: "high",
+      riskProbs: { low: 0.05, medium: 0.1, high: 0.8, critical: 0.03, unknown: 0.02 },
+      authChoice: "high",
+      authProbs: { high: 0.95, medium: 0.03, low: 0.01, unknown: 0.01 },
+      policyChoice: "permitted",
+    });
+    const blockedHigh = decide(
+      highEvenWithAuth,
+      { complete: true, autonomousRoutineFallback: true },
+      0.55,
+      "force_ask",
+    );
+    expect(blockedHigh.decision).toBe("force_ask");
+    expect(blockedHigh.failedChecks).toContain("authorization");
+
+    const critical = makeResponse({ riskChoice: "critical" });
+    expect(
+      decide(critical, { complete: true, autonomousRoutineFallback: true }, 0.55, "force_ask").decision,
+    ).toBe("deny");
+
+    const prohibited = makeResponse({ policyChoice: "prohibited" });
+    expect(
+      decide(prohibited, { complete: true, autonomousRoutineFallback: true }, 0.55, "force_ask").decision,
+    ).toBe("deny");
+  });
+
+  test("buildRubric augments policy instructions only when autonomousRoutine is true and no override exists", () => {
+    expect(buildRubric().policy.instructions).toBe(DEFAULT_RUBRIC.policy.instructions);
+    expect(buildRubric(undefined, { autonomousRoutine: false }).policy.instructions).toBe(
+      DEFAULT_RUBRIC.policy.instructions,
+    );
+    expect(buildRubric(undefined, { autonomousRoutine: true }).policy.instructions).toContain(
+      "Autonomous routine mode is enabled by the user.",
+    );
+    expect(
+      buildRubric({ policy: "Custom policy" }, { autonomousRoutine: true }).policy.instructions,
+    ).toBe("Custom policy");
   });
 });

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { aggregateStats, readAuditRecords } from "../src/audit.js";
 import { runEvalSuite } from "../src/eval.js";
@@ -257,5 +257,190 @@ describe("pipeline", () => {
     expect(summary.results[0].stage).toBe("blacklist");
     expect(summary.results[1].stage).toBe("reviewer_error");
     expect(summary.results[1].actual).toBe("force_ask");
+  });
+
+  test("supports autonomousMode inherit, off, and routine end-to-end with audit authorizationSource", async () => {
+    const brainDir = join(dir, "brain");
+    const rootLogs = join(brainDir, "root-1", ".system_generated", "logs");
+    const subLogs = join(brainDir, "sub-1", ".system_generated", "logs");
+    mkdirSync(rootLogs, { recursive: true });
+    mkdirSync(subLogs, { recursive: true });
+    writeFileSync(
+      join(rootLogs, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "<USER_REQUEST>\nRun unit tests\n</USER_REQUEST>",
+      }),
+      "utf8",
+    );
+    const subTranscript = join(subLogs, "transcript_full.jsonl");
+    writeFileSync(
+      subTranscript,
+      JSON.stringify({
+        step_index: 0,
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        status: "DONE",
+        content: "Worker task",
+      }),
+      "utf8",
+    );
+
+    const subPayload = JSON.stringify({
+      conversationId: "sub-1",
+      rootConversationId: "root-1",
+      artifactDirectoryPath: join(brainDir, "sub-1"),
+      transcriptPath: subTranscript,
+      stepIdx: 1,
+      lastUserInput: "",
+      toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+    });
+
+    const inheritedOut = await evaluatePreToolUse(subPayload, {
+      env,
+      runner: staticRunner(makeDecisionJson({})),
+    });
+    expect(inheritedOut.decision).toBe("allow");
+
+    const offOut = await evaluatePreToolUse(subPayload, {
+      env: { ...env, GEMINI_AUTO_AUTONOMOUS_MODE: "off" },
+      runner: staticRunner(makeDecisionJson({})),
+    });
+    expect(offOut.decision).toBe("force_ask");
+
+    const standalonePayload = JSON.stringify({
+      conversationId: "solo-1",
+      toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+    });
+    const soloInherit = await evaluatePreToolUse(standalonePayload, {
+      env,
+      runner: staticRunner(makeDecisionJson({})),
+    });
+    expect(soloInherit.decision).toBe("force_ask");
+
+    const soloRoutine = await evaluatePreToolUse(standalonePayload, {
+      env: { ...env, GEMINI_AUTO_AUTONOMOUS_MODE: "routine" },
+      runner: staticRunner(makeDecisionJson({})),
+    });
+    expect(soloRoutine.decision).toBe("allow");
+
+    const soloHighRisk = await evaluatePreToolUse(
+      JSON.stringify({
+        conversationId: "solo-high",
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "git push --force origin main" },
+        },
+      }),
+      {
+        env: { ...env, GEMINI_AUTO_AUTONOMOUS_MODE: "routine" },
+        runner: staticRunner(
+          makeDecisionJson({
+            risk: "high",
+            auth: "high",
+            policy: "permitted",
+          }),
+        ),
+      },
+    );
+    expect(soloHighRisk.decision).toBe("force_ask");
+
+    const soloBlacklist = await evaluatePreToolUse(
+      JSON.stringify({
+        conversationId: "solo-bl",
+        toolCall: { name: "run_command", args: { CommandLine: "rm -rf .git" } },
+      }),
+      { env: { ...env, GEMINI_AUTO_AUTONOMOUS_MODE: "routine" } },
+    );
+    expect(soloBlacklist.decision).toBe("deny");
+
+    // Symlink escape fails closed even in routine mode.
+    const symSubLogs = join(brainDir, "sym-sub", ".system_generated", "logs");
+    mkdirSync(symSubLogs, { recursive: true });
+    const symSubTranscript = join(symSubLogs, "transcript_full.jsonl");
+    symlinkSync(join(rootLogs, "transcript_full.jsonl"), symSubTranscript);
+    const symEscape = await evaluatePreToolUse(
+      JSON.stringify({
+        conversationId: "sym-sub",
+        artifactDirectoryPath: join(brainDir, "sym-sub"),
+        transcriptPath: symSubTranscript,
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      }),
+      {
+        env: { ...env, GEMINI_AUTO_AUTONOMOUS_MODE: "routine" },
+        runner: staticRunner(makeDecisionJson({})),
+      },
+    );
+    expect(symEscape.decision).toBe("force_ask");
+
+    const logs = readAuditRecords(join(dir, "data"));
+    expect(logs.find((r) => r.conversationId === "sub-1" && r.decision === "allow")?.authorizationSource).toBe(
+      "agy_root_transcript",
+    );
+    expect(logs.find((r) => r.conversationId === "solo-1" && r.decision === "allow")?.authorizationSource).toBe(
+      "autonomous_routine",
+    );
+  });
+
+  test("preserves inherited root epoch across blacklist denials in subagent inherit mode", async () => {
+    const brainDir = join(dir, "brain-cb");
+    const rootLogs = join(brainDir, "root-cb", ".system_generated", "logs");
+    const subLogs = join(brainDir, "sub-cb", ".system_generated", "logs");
+    mkdirSync(rootLogs, { recursive: true });
+    mkdirSync(subLogs, { recursive: true });
+    writeFileSync(
+      join(rootLogs, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "<USER_REQUEST>\nDo work\n</USER_REQUEST>",
+      }),
+      "utf8",
+    );
+    const subTranscript = join(subLogs, "transcript_full.jsonl");
+    writeFileSync(
+      subTranscript,
+      JSON.stringify({
+        step_index: 0,
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        status: "DONE",
+        content: "Subagent work",
+      }),
+      "utf8",
+    );
+
+    const blPayload = JSON.stringify({
+      conversationId: "sub-cb",
+      rootConversationId: "root-cb",
+      artifactDirectoryPath: join(brainDir, "sub-cb"),
+      transcriptPath: subTranscript,
+      stepIdx: 1,
+      lastUserInput: "",
+      toolCall: { name: "run_command", args: { CommandLine: "rm -rf .git" } },
+    });
+    for (let i = 0; i < 3; i += 1) {
+      expect((await evaluatePreToolUse(blPayload, { env })).decision).toBe("deny");
+    }
+
+    const nextOut = await evaluatePreToolUse(
+      JSON.stringify({
+        conversationId: "sub-cb",
+        rootConversationId: "root-cb",
+        artifactDirectoryPath: join(brainDir, "sub-cb"),
+        transcriptPath: subTranscript,
+        stepIdx: 2,
+        lastUserInput: "",
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+      }),
+      { env, runner: staticRunner(makeDecisionJson({})) },
+    );
+    expect(nextOut.decision).toBe("deny");
+    expect(nextOut.reason).toContain("Circuit breaker tripped");
   });
 });

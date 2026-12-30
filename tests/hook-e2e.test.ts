@@ -95,6 +95,19 @@ describe("built bundle e2e (bun and node)", () => {
       };
       expect(bigJson.decision).toBe("deny");
       expect(bigJson.reason).toContain("8 MiB");
+
+      const badMode = runBundle(
+        runtime,
+        HOOK_BUNDLE,
+        [],
+        JSON.stringify({
+          conversationId: `e2e-mode-${runtime}`,
+          toolCall: { name: "read_file", args: {} },
+        }),
+        { ...env, GEMINI_AUTO_AUTONOMOUS_MODE: "bogus" },
+      );
+      expect(badMode.exitCode).toBe(0);
+      expect((JSON.parse(badMode.stdout) as { decision: string }).decision).toBe("deny");
     }
   });
 
@@ -121,9 +134,11 @@ describe("built bundle e2e (bun and node)", () => {
 
       const cfgRes = runBundle(runtime, CLI_BUNDLE, ["config", "--json"], "", env);
       expect(cfgRes.exitCode).toBe(0);
-      expect((JSON.parse(cfgRes.stdout) as { config: { model: string } }).config.model).toBe(
-        "gemini-decision-2",
-      );
+      const parsedCfg = JSON.parse(cfgRes.stdout) as {
+        config: { model: string; autonomousMode: string };
+      };
+      expect(parsedCfg.config.model).toBe("gemini-decision-2");
+      expect(parsedCfg.config.autonomousMode).toBe("inherit");
     }
   });
 });

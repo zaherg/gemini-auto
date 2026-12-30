@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   DEFAULT_CONFIG,
@@ -32,6 +32,7 @@ describe("config", () => {
     expect(loaded.config.model).toBe(DEFAULT_CONFIG.model);
     expect(loaded.config.probabilityThreshold).toBe(0.55);
     expect(loaded.config.uncertainDecision).toBe("force_ask");
+    expect(loaded.config.autonomousMode).toBe("inherit");
     expect(loaded.effectiveWhitelist.has("read_file")).toBe(true);
   });
 
@@ -43,6 +44,7 @@ describe("config", () => {
         model: "gemini-decision-1",
         probabilityThreshold: 0.7,
         uncertainDecision: "ask",
+        autonomousMode: "off",
         extraWhitelistTools: ["my_safe_tool"],
         blacklistPatterns: ["danger-cmd"],
         instructions: { risk: "Custom risk rule" },
@@ -57,11 +59,13 @@ describe("config", () => {
       GEMINI_AUTO_MODEL: "gemini-decision-2",
       GEMINI_AUTO_THRESHOLD: "0.62",
       GEMINI_AUTO_ENABLED: "false",
+      GEMINI_AUTO_AUTONOMOUS_MODE: "routine",
     });
     expect(loaded.config.enabled).toBe(false);
     expect(loaded.config.model).toBe("gemini-decision-2");
     expect(loaded.config.probabilityThreshold).toBe(0.62);
     expect(loaded.config.uncertainDecision).toBe("ask");
+    expect(loaded.config.autonomousMode).toBe("routine");
     expect(loaded.config.circuitBreaker.maxConsecutiveDenials).toBe(5);
     expect(loaded.effectiveWhitelist.has("my_safe_tool")).toBe(true);
     expect(loaded.compiledBlacklist).toHaveLength(1);
@@ -69,6 +73,7 @@ describe("config", () => {
       "GEMINI_AUTO_ENABLED",
       "GEMINI_AUTO_MODEL",
       "GEMINI_AUTO_THRESHOLD",
+      "GEMINI_AUTO_AUTONOMOUS_MODE",
     ]);
   });
 
@@ -95,11 +100,24 @@ describe("config", () => {
     expect(() =>
       parseConfigObject({ instructions: { policy: "a".repeat(4097) } }),
     ).toThrow();
+    expect(() => parseConfigObject({ autonomousMode: "yolo" })).toThrow(
+      "Config 'autonomousMode' must be one of: off, inherit, routine",
+    );
+    expect(() =>
+      loadConfig({
+        GEMINI_AUTO_CONFIG: join(dir, "missing.json"),
+        GEMINI_AUTO_DATA_DIR: join(dir, "data"),
+        GEMINI_AUTO_AUTONOMOUS_MODE: "invalid",
+      }),
+    ).toThrow("Env GEMINI_AUTO_AUTONOMOUS_MODE must be one of: off, inherit, routine");
   });
 
   test("writeStarterConfig is idempotent unless forced", () => {
     const cfgPath = join(dir, "nested", "config.json");
     expect(writeStarterConfig(cfgPath, false).written).toBe(true);
+    expect(
+      parseConfigObject(JSON.parse(readFileSync(cfgPath, "utf8"))).autonomousMode,
+    ).toBe("inherit");
     expect(writeStarterConfig(cfgPath, false).written).toBe(false);
     expect(writeStarterConfig(cfgPath, true).written).toBe(true);
   });

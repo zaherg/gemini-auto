@@ -311,4 +311,378 @@ describe("authorization", () => {
       computeAuthorizationEpoch({ ...auth, availability: "unavailable" }),
     ).toBeNull();
   });
+
+  test("inherits parent user messages from verified sibling rootConversationId in inherit and routine modes", () => {
+    const root = createConversationTranscript(
+      "root-conv",
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          source: "USER_EXPLICIT",
+          status: "DONE",
+          content: "<USER_REQUEST>\nFix auth tests\n</USER_REQUEST>",
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: "USER_INPUT",
+          source: "USER_EXPLICIT",
+          status: "DONE",
+          content: "<USER_REQUEST>\nRun bun test\n</USER_REQUEST>",
+        }),
+      ].join("\n"),
+    );
+    const sub = createConversationTranscript(
+      "sub-conv",
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: "SYSTEM_MESSAGE",
+          source: "SYSTEM_SDK",
+          status: "DONE",
+          content: "Assigned task",
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          source: "MODEL",
+          status: "DONE",
+          content: "Running tests",
+        }),
+      ].join("\n"),
+    );
+
+    const payload = {
+      conversationId: "sub-conv",
+      rootConversationId: "root-conv",
+      artifactDirectoryPath: sub.artifactDir,
+      transcriptPath: sub.transcriptPath,
+      stepIdx: 2,
+      lastUserInput: "",
+    };
+
+    for (const mode of ["inherit", "routine"] as const) {
+      const res = collectAuthorization(payload, { autonomousMode: mode });
+      expect(res.auth.availability).toBe("available");
+      expect(res.auth.latest_user_message?.text).toBe("Run bun test");
+      expect(res.auth.latest_user_message?.source).toBe("agy_root_transcript");
+      expect(res.auth.relevant_prior_messages.map((m) => m.text)).toEqual([
+        "Fix auth tests",
+      ]);
+      expect(res.diagnostics.source).toBe("agy_root_transcript");
+      expect(res.diagnostics.rootConversationId).toBe("root-conv");
+    }
+
+    const offRes = collectAuthorization(payload, { autonomousMode: "off" });
+    expect(offRes.auth.availability).toBe("unavailable");
+    expect(offRes.diagnostics.benignAbsence).toBe(true);
+    expect(root.artifactDir.length).toBeGreaterThan(0);
+  });
+
+  test("inherits from rootConversationId when subagent transcript is ENOENT with existing or uncreated artifactDir", () => {
+    createConversationTranscript(
+      "root-enoent",
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Parent request",
+      }),
+    );
+
+    const existingSubDir = join(dir, "sub-existing");
+    mkdirSync(existingSubDir, { recursive: true });
+    const existingRes = collectAuthorization({
+      conversationId: "sub-existing",
+      rootConversationId: "root-enoent",
+      artifactDirectoryPath: existingSubDir,
+      transcriptPath: join(
+        existingSubDir,
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+      ),
+      lastUserInput: "",
+    });
+    expect(existingRes.auth.availability).toBe("available");
+    expect(existingRes.auth.latest_user_message?.text).toBe("Parent request");
+    expect(existingRes.diagnostics.source).toBe("agy_root_transcript");
+
+    const uncreatedSubDir = join(dir, "sub-uncreated");
+    const uncreatedRes = collectAuthorization({
+      conversationId: "sub-uncreated",
+      rootConversationId: "root-enoent",
+      artifactDirectoryPath: uncreatedSubDir,
+      transcriptPath: join(
+        uncreatedSubDir,
+        ".system_generated",
+        "logs",
+        "transcript_full.jsonl",
+      ),
+      lastUserInput: "",
+    });
+    expect(uncreatedRes.auth.availability).toBe("available");
+    expect(uncreatedRes.auth.latest_user_message?.text).toBe("Parent request");
+    expect(uncreatedRes.diagnostics.source).toBe("agy_root_transcript");
+  });
+
+  test("prefers own user messages, skips self-root lookup, and marks empty root as benignAbsence", () => {
+    createConversationTranscript(
+      "root-own",
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Root message",
+      }),
+    );
+    const own = createConversationTranscript(
+      "sub-own",
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Direct message",
+      }),
+    );
+    const ownRes = collectAuthorization({
+      conversationId: "sub-own",
+      rootConversationId: "root-own",
+      artifactDirectoryPath: own.artifactDir,
+      transcriptPath: own.transcriptPath,
+      stepIdx: 2,
+    });
+    expect(ownRes.auth.latest_user_message?.text).toBe("Direct message");
+    expect(ownRes.diagnostics.source).toBe("agy_transcript");
+
+    const emptyRoot = createConversationTranscript(
+      "root-empty",
+      JSON.stringify({
+        step_index: 0,
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        status: "DONE",
+        content: "No user input here",
+      }),
+    );
+    const selfRes = collectAuthorization({
+      conversationId: "root-empty",
+      rootConversationId: "root-empty",
+      artifactDirectoryPath: emptyRoot.artifactDir,
+      transcriptPath: emptyRoot.transcriptPath,
+      stepIdx: 2,
+    });
+    expect(selfRes.auth.availability).toBe("unavailable");
+    expect(selfRes.diagnostics.source).toBe("agy_transcript");
+    expect(selfRes.diagnostics.benignAbsence).toBe(true);
+
+    const subWithEmptyRoot = createConversationTranscript(
+      "sub-empty-root",
+      JSON.stringify({
+        step_index: 0,
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        status: "DONE",
+        content: "Only system",
+      }),
+    );
+    const emptyRootRes = collectAuthorization({
+      conversationId: "sub-empty-root",
+      rootConversationId: "root-empty",
+      artifactDirectoryPath: subWithEmptyRoot.artifactDir,
+      transcriptPath: subWithEmptyRoot.transcriptPath,
+      stepIdx: 2,
+      lastUserInput: "",
+    });
+    expect(emptyRootRes.auth.availability).toBe("unavailable");
+    expect(emptyRootRes.diagnostics.source).toBe("agy_root_transcript");
+    expect(emptyRootRes.diagnostics.benignAbsence).toBe(true);
+  });
+
+  test("rejects traversal, symlink escapes, malformed transcripts, and foreign own paths without fallback", () => {
+    const outsideDir = join(dir, "outside");
+    mkdirSync(outsideDir, { recursive: true });
+    const outsideLogs = join(outsideDir, "outside-conv", ".system_generated", "logs");
+    mkdirSync(outsideLogs, { recursive: true });
+    const outsideTranscript = join(outsideLogs, "transcript_full.jsonl");
+    writeFileSync(
+      outsideTranscript,
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Outside secret",
+      }),
+      "utf8",
+    );
+
+    const brainDir = join(dir, "brain");
+    mkdirSync(brainDir, { recursive: true });
+    const subDir = join(brainDir, "sub-sec");
+    const subLogs = join(subDir, ".system_generated", "logs");
+    mkdirSync(subLogs, { recursive: true });
+    const subTranscript = join(subLogs, "transcript_full.jsonl");
+    writeFileSync(
+      subTranscript,
+      JSON.stringify({
+        step_index: 0,
+        type: "SYSTEM_MESSAGE",
+        source: "SYSTEM_SDK",
+        status: "DONE",
+        content: "Sub system",
+      }),
+      "utf8",
+    );
+
+    const validRootLogs = join(brainDir, "valid-root", ".system_generated", "logs");
+    mkdirSync(validRootLogs, { recursive: true });
+    writeFileSync(
+      join(validRootLogs, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 0,
+        type: "USER_INPUT",
+        source: "USER_EXPLICIT",
+        status: "DONE",
+        content: "Valid root msg",
+      }),
+      "utf8",
+    );
+
+    // Traversal and bad rootConversationId values.
+    for (const badId of ["../outside/outside-conv", "a/b", "a\\b", ".", "..", "a\0b"]) {
+      const res = collectAuthorization({
+        conversationId: "sub-sec",
+        rootConversationId: badId,
+        artifactDirectoryPath: subDir,
+        transcriptPath: subTranscript,
+        lastUserInput: "Must not fall back",
+      });
+      expect(res.auth.availability).toBe("unavailable");
+      expect(res.diagnostics.benignAbsence).not.toBe(true);
+      expect(res.diagnostics.rejectedReason).toBe("invalid_root_conversation_id");
+    }
+
+    // Symlinked sibling dir escaping brain/.
+    symlinkSync(join(outsideDir, "outside-conv"), join(brainDir, "escape-root"));
+    const escapeSibling = collectAuthorization({
+      conversationId: "sub-sec",
+      rootConversationId: "escape-root",
+      artifactDirectoryPath: subDir,
+      transcriptPath: subTranscript,
+      lastUserInput: "Must not fall back",
+    });
+    expect(escapeSibling.auth.availability).toBe("unavailable");
+    expect(escapeSibling.diagnostics.benignAbsence).not.toBe(true);
+    expect(escapeSibling.diagnostics.rejectedReason).toBe("foreign_root_path");
+
+    // Symlinked sibling dir pointing to another valid conv inside brain/.
+    symlinkSync(join(brainDir, "valid-root"), join(brainDir, "alias-root"));
+    const aliasSibling = collectAuthorization({
+      conversationId: "sub-sec",
+      rootConversationId: "alias-root",
+      artifactDirectoryPath: subDir,
+      transcriptPath: subTranscript,
+      lastUserInput: "Must not fall back",
+    });
+    expect(aliasSibling.auth.availability).toBe("unavailable");
+    expect(aliasSibling.diagnostics.benignAbsence).not.toBe(true);
+    expect(aliasSibling.diagnostics.rejectedReason).toBe("foreign_root_path");
+
+    // Symlinked logs directory inside root.
+    const symlinkLogsRoot = join(brainDir, "sym-logs-root");
+    mkdirSync(join(symlinkLogsRoot, ".system_generated"), { recursive: true });
+    symlinkSync(outsideLogs, join(symlinkLogsRoot, ".system_generated", "logs"));
+    const symLogsRes = collectAuthorization({
+      conversationId: "sub-sec",
+      rootConversationId: "sym-logs-root",
+      artifactDirectoryPath: subDir,
+      transcriptPath: subTranscript,
+      lastUserInput: "Must not fall back",
+    });
+    expect(symLogsRes.auth.availability).toBe("unavailable");
+    expect(symLogsRes.diagnostics.benignAbsence).not.toBe(true);
+    expect(symLogsRes.diagnostics.rejectedReason).toBe("foreign_root_path");
+
+    // Symlinked transcript_full.jsonl inside root.
+    const symFileLogs = join(brainDir, "sym-file-root", ".system_generated", "logs");
+    mkdirSync(symFileLogs, { recursive: true });
+    symlinkSync(outsideTranscript, join(symFileLogs, "transcript_full.jsonl"));
+    const symFileRes = collectAuthorization({
+      conversationId: "sub-sec",
+      rootConversationId: "sym-file-root",
+      artifactDirectoryPath: subDir,
+      transcriptPath: subTranscript,
+      lastUserInput: "Must not fall back",
+    });
+    expect(symFileRes.auth.availability).toBe("unavailable");
+    expect(symFileRes.diagnostics.benignAbsence).not.toBe(true);
+    expect(symFileRes.diagnostics.rejectedReason).toBe("foreign_root_path");
+
+    // Symlinked subagent artifactDirectoryPath escaping brain/.
+    const outsideSub = join(outsideDir, "escaped-sub");
+    mkdirSync(outsideSub, { recursive: true });
+    const symlinkSub = join(brainDir, "escaped-sub");
+    symlinkSync(outsideSub, symlinkSub);
+    const symSubRes = collectAuthorization({
+      conversationId: "escaped-sub",
+      rootConversationId: "valid-root",
+      artifactDirectoryPath: symlinkSub,
+      transcriptPath: join(symlinkSub, ".system_generated", "logs", "transcript_full.jsonl"),
+      lastUserInput: "Must not fall back",
+    });
+    expect(symSubRes.auth.availability).toBe("unavailable");
+    expect(symSubRes.diagnostics.benignAbsence).not.toBe(true);
+    expect(symSubRes.diagnostics.rejectedReason).toBe("foreign_root_path");
+
+    // Malformed root transcript JSONL.
+    const malformedRootLogs = join(brainDir, "bad-root", ".system_generated", "logs");
+    mkdirSync(malformedRootLogs, { recursive: true });
+    writeFileSync(join(malformedRootLogs, "transcript_full.jsonl"), "{not json\n", "utf8");
+    const badRootRes = collectAuthorization({
+      conversationId: "sub-sec",
+      rootConversationId: "bad-root",
+      artifactDirectoryPath: subDir,
+      transcriptPath: subTranscript,
+      lastUserInput: "Must not fall back",
+    });
+    expect(badRootRes.auth.availability).toBe("unavailable");
+    expect(badRootRes.diagnostics.benignAbsence).not.toBe(true);
+    expect(badRootRes.diagnostics.rejectedReason).toBe("malformed_transcript");
+
+    // Malformed own transcript must NOT fall back to rootConversationId.
+    const badSubLogs = join(brainDir, "bad-sub", ".system_generated", "logs");
+    mkdirSync(badSubLogs, { recursive: true });
+    const badSubTranscript = join(badSubLogs, "transcript_full.jsonl");
+    writeFileSync(badSubTranscript, "not-json\n", "utf8");
+    const badOwnRes = collectAuthorization({
+      conversationId: "bad-sub",
+      rootConversationId: "valid-root",
+      artifactDirectoryPath: join(brainDir, "bad-sub"),
+      transcriptPath: badSubTranscript,
+      lastUserInput: "Must not fall back",
+    });
+    expect(badOwnRes.auth.availability).toBe("unavailable");
+    expect(badOwnRes.diagnostics.benignAbsence).not.toBe(true);
+    expect(badOwnRes.diagnostics.rejectedReason).toBe("malformed_transcript");
+
+    // Foreign own transcriptPath must NOT fall back to rootConversationId.
+    const foreignSubLogs = join(brainDir, "foreign-sub", ".system_generated", "logs");
+    mkdirSync(foreignSubLogs, { recursive: true });
+    const foreignSubLink = join(foreignSubLogs, "transcript_full.jsonl");
+    symlinkSync(outsideTranscript, foreignSubLink);
+    const foreignOwnRes = collectAuthorization({
+      conversationId: "foreign-sub",
+      rootConversationId: "valid-root",
+      artifactDirectoryPath: join(brainDir, "foreign-sub"),
+      transcriptPath: foreignSubLink,
+      lastUserInput: "Must not fall back",
+    });
+    expect(foreignOwnRes.auth.availability).toBe("unavailable");
+    expect(foreignOwnRes.diagnostics.benignAbsence).not.toBe(true);
+    expect(foreignOwnRes.diagnostics.rejectedReason).toBe("foreign_transcript_path");
+  });
 });

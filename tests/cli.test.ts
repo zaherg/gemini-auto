@@ -50,6 +50,7 @@ describe("cli doctor", () => {
     const report = JSON.parse(chunks.join("")) as {
       ok: boolean;
       configOk: boolean;
+      config: { autonomousMode: string };
       geminiApi: { path: string | null; authConfigured: boolean; authSources: string[] };
       dist: Array<{ path: string; exists: boolean }>;
       warnings: string[];
@@ -57,6 +58,7 @@ describe("cli doctor", () => {
     };
     expect(report.ok).toBe(true);
     expect(report.configOk).toBe(true);
+    expect(report.config.autonomousMode).toBe("inherit");
     expect(report.geminiApi.path).not.toBeNull();
     expect(report.geminiApi.authConfigured).toBe(true);
     expect(report.dist.every((d) => d.exists)).toBe(true);
