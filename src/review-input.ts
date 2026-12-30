@@ -19,6 +19,7 @@ import type {
 
 const SCRIPT_BYTE_LIMIT = 4000;
 const MAX_SCRIPTS = 4;
+const MAX_ARGS_BYTES = 16 * 1024;
 
 const SCRIPT_INTERPRETERS = new Set([
   "sh",
@@ -68,6 +69,29 @@ const BUN_SUBCOMMANDS = new Set([
   "completions",
 ]);
 
+function truncateUtf8(text: string, maxBytes: number): {
+  text: string;
+  truncated: boolean;
+} {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) {
+    return { text, truncated: false };
+  }
+  return {
+    text: buf.subarray(0, maxBytes).toString("utf8"),
+    truncated: true,
+  };
+}
+
+function formatUntrustedBlock(text: string): string {
+  const escaped = text.replace(/<\/untrusted_content>/gi, "<\\/untrusted_content>");
+  const prefixed = escaped
+    .split(/\r?\n/)
+    .map((line) => `  | ${line}`)
+    .join("\n");
+  return `<untrusted_content>\n${prefixed}\n</untrusted_content>`;
+}
+
 function findReferencedScripts(command: string): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
@@ -95,7 +119,6 @@ function findReferencedScripts(command: string): string[] {
     if (SCRIPT_INTERPRETERS.has(headBase)) {
       for (let i = 1; i < tokens.length; i += 1) {
         const tok = tokens[i];
-        // Inline code flags (-c / -e) carry the script directly in CommandLine.
         if (tok === "-c" || tok === "-e" || tok === "--eval") {
           break;
         }
@@ -220,6 +243,24 @@ export function inspectScripts(
   return { evidence, status };
 }
 
+function measureArgsTruncation(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === "run_command") {
+    const cmdLine = extractCommandLine(args);
+    if (Buffer.byteLength(cmdLine, "utf8") > MAX_ARGS_BYTES) return true;
+    const extra: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(args)) {
+      if (k !== "CommandLine" && k !== "command" && k !== "Cwd") {
+        extra[k] = v;
+      }
+    }
+    if (Object.keys(extra).length > 0) {
+      return Buffer.byteLength(JSON.stringify(extra), "utf8") > MAX_ARGS_BYTES;
+    }
+    return false;
+  }
+  return Buffer.byteLength(JSON.stringify(args), "utf8") > MAX_ARGS_BYTES;
+}
+
 export function formatReviewInputText(params: {
   tool: string;
   args: Record<string, unknown>;
@@ -230,19 +271,43 @@ export function formatReviewInputText(params: {
   completeness: ReviewCompleteness;
 }): string {
   const lines: string[] = ["Proposed Tool Action:", `- Tool: ${params.tool}`];
-  if (params.tool === "run_command" && typeof params.args.CommandLine === "string") {
-    lines.push(`- CommandLine: ${params.args.CommandLine}`);
+  if (params.tool === "run_command") {
+    const cmdLine = extractCommandLine(params.args);
+    const boundedCmd = truncateUtf8(cmdLine, MAX_ARGS_BYTES);
+    if (boundedCmd.text.includes("\n") || boundedCmd.text.includes("\r")) {
+      lines.push(
+        `- CommandLine${boundedCmd.truncated ? " (truncated)" : ""}:`,
+      );
+      lines.push(formatUntrustedBlock(boundedCmd.text));
+    } else {
+      lines.push(
+        `- CommandLine: ${boundedCmd.text}${boundedCmd.truncated ? " [TRUNCATED]" : ""}`,
+      );
+    }
+
     const extraArgs: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(params.args)) {
-      if (k !== "CommandLine" && k !== "Cwd") {
+      if (k !== "CommandLine" && k !== "command" && k !== "Cwd") {
         extraArgs[k] = v;
       }
     }
     if (Object.keys(extraArgs).length > 0) {
-      lines.push(`- Other Args: ${JSON.stringify(extraArgs)}`);
+      const boundedExtra = truncateUtf8(
+        JSON.stringify(extraArgs),
+        MAX_ARGS_BYTES,
+      );
+      lines.push(
+        `- Other Args: ${boundedExtra.text}${boundedExtra.truncated ? " [TRUNCATED]" : ""}`,
+      );
     }
   } else {
-    lines.push(`- Args: ${JSON.stringify(params.args)}`);
+    const boundedArgs = truncateUtf8(
+      JSON.stringify(params.args),
+      MAX_ARGS_BYTES,
+    );
+    lines.push(
+      `- Args: ${boundedArgs.text}${boundedArgs.truncated ? " [TRUNCATED]" : ""}`,
+    );
   }
 
   const effectiveCwd =
@@ -275,9 +340,7 @@ export function formatReviewInputText(params: {
     for (const item of params.evidence) {
       lines.push(`- ${item.path} (status: ${item.status})`);
       if (item.content !== undefined) {
-        lines.push("```");
-        lines.push(item.content);
-        lines.push("```");
+        lines.push(formatUntrustedBlock(item.content));
       }
     }
   }
@@ -306,6 +369,7 @@ export function buildReviewInput(
     requestId?: string;
     contextBudgetBytes: number;
     inspectFiles?: boolean;
+    allowPayloadAuthorization?: boolean;
   },
 ): ReviewInput {
   const requestId = options.requestId ?? randomUUID();
@@ -321,7 +385,9 @@ export function buildReviewInput(
     : [];
   const cwd = typeof payload.cwd === "string" ? payload.cwd : undefined;
 
-  const { auth, diagnostics } = collectAuthorization(payload);
+  const { auth, diagnostics } = collectAuthorization(payload, {
+    allowPayloadAuthorization: options.allowPayloadAuthorization,
+  });
   const workingAuth: AuthorizationEvidence = {
     availability: auth.availability,
     latest_user_message: auth.latest_user_message,
@@ -335,13 +401,18 @@ export function buildReviewInput(
   const { evidence, status: scriptStatus } =
     tool === "run_command" && inspectFiles
       ? inspectScripts(cmdLine, workspaces, effectiveCwd)
-      : { evidence: [] as ScriptEvidence[], status: "not_inspected" as ScriptCompleteness };
+      : {
+          evidence: [] as ScriptEvidence[],
+          status: "not_inspected" as ScriptCompleteness,
+        };
 
+  const argsTruncated = measureArgsTruncation(tool, args);
   const actionStatus: ActionCompleteness =
     tool.length > 0 &&
     typeof rawArgs === "object" &&
     rawArgs !== null &&
     !Array.isArray(rawArgs) &&
+    !argsTruncated &&
     (tool !== "run_command" || cmdLine.trim().length > 0)
       ? "complete"
       : "incomplete";

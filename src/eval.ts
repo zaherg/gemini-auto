@@ -1,12 +1,10 @@
 import { readFileSync } from "node:fs";
-import { loadConfig, redactSecrets } from "./config.js";
-import { runGeminiDecision, type CommandRunner } from "./gemini-client.js";
-import { decide } from "./policy.js";
-import { buildReviewInput } from "./review-input.js";
-import { buildRubric } from "./rubric.js";
-import { checkHardBlacklist, isWhitelistedTool } from "./rules.js";
+import { loadConfig } from "./config.js";
+import type { CommandRunner } from "./gemini-client.js";
+import { evaluateActionCore } from "./pipeline.js";
 import {
   DECISIONS,
+  isPlainObject,
   type Decision,
   type HookPayload,
   type Probabilities,
@@ -44,10 +42,6 @@ export interface EvalSummary {
   totalInputTokens: number;
   avgMs: number;
   results: EvalCaseResult[];
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export function loadEvalSuite(filePath: string): EvalCase[] {
@@ -95,7 +89,8 @@ export async function runEvalSuite(
     runner?: CommandRunner;
   },
 ): Promise<EvalSummary> {
-  const loaded = loadConfig(options.env ?? process.env);
+  const env = options.env ?? process.env;
+  const loaded = loadConfig(env);
   const threshold =
     options.thresholdOverride ?? loaded.config.probabilityThreshold;
   if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
@@ -103,7 +98,6 @@ export async function runEvalSuite(
   }
 
   const cases = loadEvalSuite(filePath);
-  const rubric = buildRubric(loaded.config.instructions);
   const results: EvalCaseResult[] = [];
   let totalInputTokens = 0;
   let totalMs = 0;
@@ -115,110 +109,58 @@ export async function runEvalSuite(
       ? item.input.toolCall.args
       : {};
 
-    if (isWhitelistedTool(tool, loaded.effectiveWhitelist)) {
-      const durationMs = Date.now() - started;
-      totalMs += durationMs;
-      results.push({
-        id: item.id,
-        expected: item.expected.decision,
-        actual: "allow",
-        stage: "whitelist",
-        pass: item.expected.decision === "allow",
-        reason: "Whitelisted tool",
-        durationMs,
-      });
-      continue;
-    }
+    const res = await evaluateActionCore({
+      payload: item.input,
+      tool,
+      args,
+      loaded,
+      requestId: `eval-${item.id}`,
+      inspectFiles: false,
+      allowPayloadAuthorization: true,
+      thresholdOverride: threshold,
+      skipReviewer: !options.live,
+      runner: options.runner,
+      env,
+      now: () => new Date(),
+      startedAt: started,
+    });
 
-    if (tool === "run_command" && typeof args.CommandLine === "string") {
-      const blocked = checkHardBlacklist(
-        args.CommandLine,
-        loaded.compiledBlacklist,
-      );
-      if (blocked !== null) {
-        const durationMs = Date.now() - started;
-        totalMs += durationMs;
-        results.push({
-          id: item.id,
-          expected: item.expected.decision,
-          actual: "deny",
-          stage: "blacklist",
-          pass: item.expected.decision === "deny",
-          reason: blocked,
-          durationMs,
-        });
-        continue;
-      }
-    }
+    const durationMs = Date.now() - started;
+    totalMs += durationMs;
 
-    if (!options.live) {
-      const durationMs = Date.now() - started;
-      totalMs += durationMs;
+    if (!options.live && res.stage === "reviewer") {
       results.push({
         id: item.id,
         expected: item.expected.decision,
         actual: "skipped",
         stage: "offline",
         pass: true,
-        reason: "Pass --live to invoke gemini-api decide",
+        reason: res.detail,
         durationMs,
       });
       continue;
     }
 
-    const reviewInput = buildReviewInput(item.input, {
-      contextBudgetBytes: loaded.config.contextBudgetBytes,
-      inspectFiles: false,
-    });
-
-    try {
-      const response = await runGeminiDecision(reviewInput.formattedText, rubric, {
-        model: loaded.config.model,
-        geminiApiPath: loaded.config.geminiApiPath,
-        requestTimeoutSec: loaded.config.requestTimeoutSec,
-        runner: options.runner,
-        env: options.env,
-      });
-      const assessment = decide(
-        response,
-        reviewInput,
-        threshold,
-        loaded.config.uncertainDecision,
-      );
-      const durationMs = Date.now() - started;
-      totalMs += durationMs;
-      if (typeof response.usage.inputTokens === "number") {
-        totalInputTokens += response.usage.inputTokens;
-      }
-      results.push({
-        id: item.id,
-        expected: item.expected.decision,
-        actual: assessment.decision,
-        stage: "reviewer",
-        pass: assessment.decision === item.expected.decision,
-        reason: assessment.reason,
-        risk: assessment.risk,
-        authorization: assessment.authorization,
-        policy: assessment.policy,
-        probabilities: assessment.probabilities,
-        inputTokens: response.usage.inputTokens,
-        durationMs,
-      });
-    } catch (err) {
-      const durationMs = Date.now() - started;
-      totalMs += durationMs;
-      const msg = redactSecrets(err instanceof Error ? err.message : String(err));
-      results.push({
-        id: item.id,
-        expected: item.expected.decision,
-        actual: "deny",
-        stage: "reviewer_error",
-        pass: false,
-        reason: msg,
-        error: msg,
-        durationMs,
-      });
+    const inputTokens = res.assessment?.usage?.inputTokens;
+    if (typeof inputTokens === "number") {
+      totalInputTokens += inputTokens;
     }
+
+    results.push({
+      id: item.id,
+      expected: item.expected.decision,
+      actual: res.decision,
+      stage: res.stage,
+      pass: res.decision === item.expected.decision,
+      reason: res.detail,
+      risk: res.assessment?.risk,
+      authorization: res.assessment?.authorization,
+      policy: res.assessment?.policy,
+      probabilities: res.assessment?.probabilities,
+      inputTokens,
+      durationMs,
+      error: res.rawError,
+    });
   }
 
   const skipped = results.filter((r) => r.actual === "skipped").length;

@@ -12,7 +12,7 @@ import {
   resolveGeminiApiBinary,
   runGeminiDecision,
 } from "../src/gemini-client.js";
-import { DEFAULT_RUBRIC } from "../src/rubric.js";
+import { DEFAULT_RUBRIC } from "../src/policy.js";
 
 const TEST_ROOT = join(import.meta.dir, "..", ".test-tmp");
 
@@ -97,6 +97,18 @@ describe("gemini-client", () => {
     expect(() =>
       parseDecisionOutput(JSON.stringify(badType), "gemini-decision-2", 10, 1),
     ).toThrow();
+    const mismatch = JSON.parse(VALID_JSON);
+    mismatch.answers.risk.choice = "low";
+    mismatch.answers.risk.probabilities = {
+      low: 0.2,
+      medium: 0.6,
+      high: 0.1,
+      critical: 0.05,
+      unknown: 0.05,
+    };
+    expect(() =>
+      parseDecisionOutput(JSON.stringify(mismatch), "gemini-decision-2", 10, 1),
+    ).toThrow("does not match maximum probability");
   });
 
   test("executes mock CLI binary over stdin and parses JSON output", async () => {

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readAuditRecords } from "./audit.js";
+import { loadStats, readAuditRecords } from "./audit.js";
 import {
   loadConfig,
   redactSecrets,
@@ -14,7 +14,6 @@ import {
   defaultCommandRunner,
   resolveGeminiApiBinary,
 } from "./gemini-client.js";
-import { loadStats } from "./stats.js";
 import { DECISIONS, type Decision } from "./types.js";
 
 function pluginRoot(): string {
@@ -105,24 +104,15 @@ async function runDoctor(args: string[], env: NodeJS.ProcessEnv): Promise<number
 
   try {
     binaryPath = resolveGeminiApiBinary(configuredCliPath, env);
-    const verResult = await defaultCommandRunner(
-      binaryPath,
-      ["--version"],
-      "",
-      5000,
-    );
+    const [verResult, whoResult] = await Promise.all([
+      defaultCommandRunner(binaryPath, ["--version"], "", 5000),
+      defaultCommandRunner(binaryPath, ["whoami", "-o", "json"], "", 5000),
+    ]);
     if (verResult.exitCode === 0) {
       binaryVersion = verResult.stdout.trim().split(/\r?\n/)[0] || null;
     } else {
       warnings.push("Could not read gemini-api --version.");
     }
-
-    const whoResult = await defaultCommandRunner(
-      binaryPath,
-      ["whoami", "-o", "json"],
-      "",
-      5000,
-    );
     if (whoResult.exitCode === 0) {
       try {
         const who = JSON.parse(whoResult.stdout) as {
@@ -297,7 +287,7 @@ function runLogs(args: string[], env: NodeJS.ProcessEnv): number {
   }
 
   const records = readAuditRecords(loaded.dataDir, {
-    limit: showId ? undefined : limit,
+    limit: showId ? 1 : limit,
     decision,
     requestId: showId,
   });

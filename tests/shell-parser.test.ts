@@ -76,6 +76,18 @@ describe("extractCommands", () => {
       "rm -rf /",
     );
   });
+
+  test("extracts grouped subshells, brace groups, and inline shell commands", () => {
+    expect(extractCommands("(rm -rf / && echo ok)")).toEqual([
+      "rm -rf /",
+      "echo ok",
+    ]);
+    expect(extractCommands("{ rm -rf /; }")).toEqual(["rm -rf /"]);
+    expect(extractCommands("echo hi && (rm -rf / && echo done)")).toContain(
+      "rm -rf /",
+    );
+    expect(extractCommands("bash -c 'rm -rf /'")).toContain("rm -rf /");
+  });
 });
 
 describe("buildPermissionOverrides", () => {
@@ -93,15 +105,24 @@ describe("buildPermissionOverrides", () => {
     ).toEqual(["command(gh pr view)"]);
   });
 
-  test("truncates long commands to 80 chars and creates file overrides", () => {
+  test("skips overlong, newline, or paren overrides and creates safe file overrides", () => {
     const longCmd = `echo ${"a".repeat(120)}`;
     expect(
       buildPermissionOverrides("run_command", { CommandLine: longCmd }),
-    ).toEqual([`command(${longCmd.slice(0, 80)})`]);
+    ).toEqual([]);
+    expect(
+      buildPermissionOverrides("run_command", { CommandLine: "echo (hi)" }),
+    ).toEqual([]);
+    expect(
+      buildPermissionOverrides("run_command", { CommandLine: "echo a\necho b" }),
+    ).toEqual(["command(echo a)", "command(echo b)"]);
 
     expect(
       buildPermissionOverrides("write_file", { Path: "/tmp/example.txt" }),
     ).toEqual(["file(/tmp/example.txt)"]);
+    expect(
+      buildPermissionOverrides("write_file", { Path: "/tmp/bad(path).txt" }),
+    ).toEqual([]);
     expect(
       buildPermissionOverrides("replace_file_content", {
         TargetFile: "/tmp/other.txt",

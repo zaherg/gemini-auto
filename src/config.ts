@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { DEFAULT_WHITELIST_TOOLS } from "./rules.js";
 import {
   UNCERTAIN_DECISIONS,
+  isPlainObject,
   type CircuitBreakerConfig,
   type GeminiAutoConfig,
   type LoadedConfig,
@@ -59,16 +60,32 @@ export const DEFAULT_CONFIG: GeminiAutoConfig = {
   diagnosticSnapshot: false,
 };
 
+function cloneDefaultConfig(): GeminiAutoConfig {
+  return {
+    ...DEFAULT_CONFIG,
+    whitelistTools: [...DEFAULT_CONFIG.whitelistTools],
+    extraWhitelistTools: [...DEFAULT_CONFIG.extraWhitelistTools],
+    blacklistPatterns: [...DEFAULT_CONFIG.blacklistPatterns],
+    instructions: {},
+    circuitBreaker: { ...DEFAULT_CONFIG.circuitBreaker },
+  };
+}
+
 export function redactSecrets(text: string): string {
   return text
     .replace(/AIza[A-Za-z0-9_-]{10,}/g, "[REDACTED_KEY]")
     .replace(/ya29\.[A-Za-z0-9._-]+/g, "[REDACTED_TOKEN]")
-    .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
-    .replace(/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]");
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+    .replace(/(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/g, "[REDACTED_TOKEN]")
+    .replace(/github_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED_TOKEN]")
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}/g, "[REDACTED_KEY]")
+    .replace(/((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]")
+    .replace(/(x-goog-api-key["']?\s*[:=]\s*["']?)[^\s"',}]+/gi, "$1[REDACTED]")
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1[REDACTED]@")
+    .replace(/((?:^|\s)(?:-u|--user)(?:\s+|=))(?:"[^"]*"|'[^']*'|\S+)/g, "$1[REDACTED]")
+    .replace(
+      /\b([A-Za-z_][A-Za-z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)/gi,
+      "$1[REDACTED]",
+    );
 }
 
 function assertAllowedKeys(
@@ -93,6 +110,30 @@ function assertStringArray(value: unknown, key: string): string[] {
 function assertPositiveInt(value: unknown, key: string, min = 1): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
     throw new Error(`Config '${key}' must be an integer >= ${min}`);
+  }
+  return value;
+}
+
+function parseTimeoutSec(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > 28
+  ) {
+    throw new Error(`${label} must be an integer between 1 and 28`);
+  }
+  return value;
+}
+
+function parseProbabilityThreshold(value: unknown, label: string): number {
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < 0 ||
+    value > 1
+  ) {
+    throw new Error(`${label} must be a finite number between 0 and 1`);
   }
   return value;
 }
@@ -207,14 +248,7 @@ export function parseConfigObject(raw: unknown): GeminiAutoConfig {
   }
   assertAllowedKeys(raw, ROOT_KEYS, "");
 
-  const cfg: GeminiAutoConfig = {
-    ...DEFAULT_CONFIG,
-    whitelistTools: [...DEFAULT_CONFIG.whitelistTools],
-    extraWhitelistTools: [...DEFAULT_CONFIG.extraWhitelistTools],
-    blacklistPatterns: [...DEFAULT_CONFIG.blacklistPatterns],
-    instructions: { ...DEFAULT_CONFIG.instructions },
-    circuitBreaker: { ...DEFAULT_CONFIG.circuitBreaker },
-  };
+  const cfg = cloneDefaultConfig();
 
   if (raw.enabled !== undefined) {
     if (typeof raw.enabled !== "boolean") {
@@ -235,24 +269,16 @@ export function parseConfigObject(raw: unknown): GeminiAutoConfig {
     cfg.geminiApiPath = raw.geminiApiPath.trim();
   }
   if (raw.requestTimeoutSec !== undefined) {
-    const val = assertPositiveInt(raw.requestTimeoutSec, "requestTimeoutSec");
-    if (val > 28) {
-      throw new Error("Config 'requestTimeoutSec' must be between 1 and 28");
-    }
-    cfg.requestTimeoutSec = val;
+    cfg.requestTimeoutSec = parseTimeoutSec(
+      raw.requestTimeoutSec,
+      "Config 'requestTimeoutSec'",
+    );
   }
   if (raw.probabilityThreshold !== undefined) {
-    if (
-      typeof raw.probabilityThreshold !== "number" ||
-      !Number.isFinite(raw.probabilityThreshold) ||
-      raw.probabilityThreshold < 0 ||
-      raw.probabilityThreshold > 1
-    ) {
-      throw new Error(
-        "Config 'probabilityThreshold' must be a finite number between 0 and 1",
-      );
-    }
-    cfg.probabilityThreshold = raw.probabilityThreshold;
+    cfg.probabilityThreshold = parseProbabilityThreshold(
+      raw.probabilityThreshold,
+      "Config 'probabilityThreshold'",
+    );
   }
   if (raw.uncertainDecision !== undefined) {
     cfg.uncertainDecision = parseUncertainDecision(
@@ -303,14 +329,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): LoadedConfig {
   const dataDir = resolveDataDir(env);
   const configFileExists = existsSync(configPath);
 
-  let config: GeminiAutoConfig = {
-    ...DEFAULT_CONFIG,
-    whitelistTools: [...DEFAULT_CONFIG.whitelistTools],
-    extraWhitelistTools: [...DEFAULT_CONFIG.extraWhitelistTools],
-    blacklistPatterns: [...DEFAULT_CONFIG.blacklistPatterns],
-    instructions: {},
-    circuitBreaker: { ...DEFAULT_CONFIG.circuitBreaker },
-  };
+  let config = cloneDefaultConfig();
 
   if (configFileExists) {
     let parsed: unknown;
@@ -342,24 +361,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): LoadedConfig {
     envOverrides.push("GEMINI_AUTO_CLI_PATH");
   }
   if (env.GEMINI_AUTO_TIMEOUT !== undefined && env.GEMINI_AUTO_TIMEOUT.trim() !== "") {
-    const parsed = Number(env.GEMINI_AUTO_TIMEOUT.trim());
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 28) {
-      throw new Error("Env GEMINI_AUTO_TIMEOUT must be an integer between 1 and 28");
-    }
-    config.requestTimeoutSec = parsed;
+    config.requestTimeoutSec = parseTimeoutSec(
+      Number(env.GEMINI_AUTO_TIMEOUT.trim()),
+      "Env GEMINI_AUTO_TIMEOUT",
+    );
     envOverrides.push("GEMINI_AUTO_TIMEOUT");
   }
   if (
     env.GEMINI_AUTO_THRESHOLD !== undefined &&
     env.GEMINI_AUTO_THRESHOLD.trim() !== ""
   ) {
-    const parsed = Number(env.GEMINI_AUTO_THRESHOLD.trim());
-    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
-      throw new Error(
-        "Env GEMINI_AUTO_THRESHOLD must be a finite number between 0 and 1",
-      );
-    }
-    config.probabilityThreshold = parsed;
+    config.probabilityThreshold = parseProbabilityThreshold(
+      Number(env.GEMINI_AUTO_THRESHOLD.trim()),
+      "Env GEMINI_AUTO_THRESHOLD",
+    );
     envOverrides.push("GEMINI_AUTO_THRESHOLD");
   }
   if (

@@ -8,33 +8,49 @@ import {
   realpathSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import type {
-  AuthorizationDiagnostics,
-  AuthorizationEvidence,
-  HookPayload,
-  UserMessage,
+import {
+  isPlainObject,
+  type AuthorizationDiagnostics,
+  type AuthorizationEvidence,
+  type HookPayload,
+  type UserMessage,
 } from "./types.js";
 
-const TRANSCRIPT_BYTE_LIMIT = 4 * 1024 * 1024;
+const INITIAL_TAIL_BYTES = 256 * 1024;
+const MAX_TAIL_BYTES = 4 * 1024 * 1024;
 const USER_MESSAGE_LIMIT = 5;
 
-function unavailable(): AuthorizationEvidence {
-  return {
-    availability: "unavailable",
-    latest_user_message: null,
-    relevant_prior_messages: [],
-  };
-}
+const ALLOWED_AUTH_KEYS = new Set([
+  "availability",
+  "latest_user_message",
+  "relevant_prior_messages",
+]);
+const ALLOWED_MESSAGE_KEYS = new Set(["id", "role", "text", "source"]);
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function unavailableResult(
+  source: string,
+  rejectedReason: string,
+  extra: Partial<AuthorizationDiagnostics> = {},
+): { auth: AuthorizationEvidence; diagnostics: AuthorizationDiagnostics } {
+  return {
+    auth: {
+      availability: "unavailable",
+      latest_user_message: null,
+      relevant_prior_messages: [],
+    },
+    diagnostics: {
+      source,
+      availability: "unavailable",
+      messageCount: 0,
+      rejectedReason,
+      ...extra,
+    },
+  };
 }
 
 function parseUserMessage(raw: unknown): UserMessage | null {
   if (!isPlainObject(raw)) return null;
-  const keys = Object.keys(raw);
-  const allowed = new Set(["id", "role", "text", "source"]);
-  if (keys.some((k) => !allowed.has(k))) return null;
+  if (Object.keys(raw).some((k) => !ALLOWED_MESSAGE_KEYS.has(k))) return null;
   if (
     typeof raw.id !== "string" ||
     raw.id.length === 0 ||
@@ -46,44 +62,37 @@ function parseUserMessage(raw: unknown): UserMessage | null {
   ) {
     return null;
   }
-  return {
-    id: raw.id,
-    role: "user",
-    text: raw.text,
-    source: raw.source,
-  };
+  return { id: raw.id, role: "user", text: raw.text, source: raw.source };
 }
 
 export function validateAuthorization(raw: unknown): AuthorizationEvidence {
-  if (!isPlainObject(raw)) return unavailable();
-  const allowed = new Set([
-    "availability",
-    "latest_user_message",
-    "relevant_prior_messages",
-  ]);
-  if (Object.keys(raw).some((k) => !allowed.has(k))) return unavailable();
+  const empty: AuthorizationEvidence = {
+    availability: "unavailable",
+    latest_user_message: null,
+    relevant_prior_messages: [],
+  };
+  if (!isPlainObject(raw)) return empty;
+  if (Object.keys(raw).some((k) => !ALLOWED_AUTH_KEYS.has(k))) return empty;
   if (
     raw.availability !== "available" &&
     raw.availability !== "unavailable" &&
     raw.availability !== "truncated"
   ) {
-    return unavailable();
+    return empty;
   }
   const latest =
     raw.latest_user_message === null
       ? null
       : parseUserMessage(raw.latest_user_message);
-  if (raw.availability === "available" && latest === null) {
-    return unavailable();
-  }
-  if (!Array.isArray(raw.relevant_prior_messages)) return unavailable();
+  if (raw.availability === "available" && latest === null) return empty;
+  if (!Array.isArray(raw.relevant_prior_messages)) return empty;
   const prior: UserMessage[] = [];
   for (const item of raw.relevant_prior_messages) {
     const parsed = parseUserMessage(item);
-    if (!parsed) return unavailable();
+    if (!parsed) return empty;
     prior.push(parsed);
   }
-  if (latest === null && prior.length > 0) return unavailable();
+  if (latest === null && prior.length > 0) return empty;
   return {
     availability: raw.availability,
     latest_user_message: latest,
@@ -138,18 +147,21 @@ function lastUserInputEvidence(raw: unknown): {
   };
 }
 
-function readTailUtf8(filePath: string): {
+interface TailRead {
   text: string;
   bytesRead: number;
   tailUsed: boolean;
-} | null {
+  fileSize: number;
+}
+
+function readTailUtf8(filePath: string, maxBytes: number): TailRead | null {
   let fd: number | undefined;
   try {
     fd = openSync(filePath, "r");
     const stat = fstatSync(fd);
     if (!stat.isFile()) return null;
     const length = stat.size;
-    const offset = Math.max(0, length - TRANSCRIPT_BYTE_LIMIT);
+    const offset = Math.max(0, length - maxBytes);
     const toRead = length - offset;
     const buffer = Buffer.allocUnsafe(toRead);
     let total = 0;
@@ -162,7 +174,6 @@ function readTailUtf8(filePath: string): {
     if (offset > 0) {
       const nlIndex = slice.indexOf(0x0a);
       if (nlIndex === -1) return null;
-      // Discard the potentially partial first line before UTF-8 decoding.
       slice = slice.subarray(nlIndex + 1);
     }
     const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -170,6 +181,7 @@ function readTailUtf8(filePath: string): {
       text: decoder.decode(slice),
       bytesRead: total,
       tailUsed: offset > 0,
+      fileSize: length,
     };
   } catch {
     return null;
@@ -184,11 +196,131 @@ function readTailUtf8(filePath: string): {
   }
 }
 
-export function collectAuthorization(payload: HookPayload): {
+type ParsedLine =
+  | { kind: "skip" }
+  | { kind: "message"; step: number; message: UserMessage }
+  | { kind: "invalid"; reason: string };
+
+function parseTranscriptLine(
+  line: string,
+  currentStep: number | null,
+  previousStep: number | null,
+  conversationId: string,
+): ParsedLine {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) {
+    return { kind: "invalid", reason: "malformed_transcript" };
+  }
+  // Skip JSON.parse for non-user records while keeping line-framing checks above.
+  if (
+    !trimmed.includes('"USER_INPUT"') ||
+    !trimmed.includes('"USER_EXPLICIT"')
+  ) {
+    return { kind: "skip" };
+  }
+  let entry: unknown;
+  try {
+    entry = JSON.parse(trimmed);
+  } catch {
+    return { kind: "invalid", reason: "malformed_transcript" };
+  }
+  if (!isPlainObject(entry)) {
+    return { kind: "invalid", reason: "malformed_transcript" };
+  }
+  const step = entry.step_index;
+  if (typeof step !== "number" || !Number.isInteger(step) || step < 0) {
+    return { kind: "invalid", reason: "malformed_transcript" };
+  }
+  if (
+    (currentStep !== null && step >= currentStep) ||
+    entry.type !== "USER_INPUT" ||
+    entry.source !== "USER_EXPLICIT"
+  ) {
+    return { kind: "skip" };
+  }
+  if (
+    entry.status !== "DONE" ||
+    (previousStep !== null && step >= previousStep) ||
+    typeof entry.content !== "string"
+  ) {
+    return { kind: "invalid", reason: "invalid_user_entry" };
+  }
+  const text = stripUserRequestWrapper(entry.content);
+  if (text.length === 0) {
+    return { kind: "invalid", reason: "empty_user_entry" };
+  }
+  return {
+    kind: "message",
+    step,
+    message: {
+      id: `${conversationId}:${step}`,
+      role: "user",
+      text,
+      source: "agy_transcript",
+    },
+  };
+}
+
+function scanTranscriptTail(
+  tail: TailRead,
+  currentStep: number | null,
+  conversationId: string,
+): {
+  messages: UserMessage[];
+  windowLimitReached: boolean;
+  historyFallback?: string;
+  errorReason?: string;
+} {
+  const messages: UserMessage[] = [];
+  let previousStep: number | null = null;
+  let windowLimitReached = false;
+  let historyFallback: string | undefined;
+
+  const lines = tail.text
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (messages.length >= USER_MESSAGE_LIMIT) {
+      windowLimitReached = true;
+      break;
+    }
+    const parsed = parseTranscriptLine(
+      lines[i],
+      currentStep,
+      previousStep,
+      conversationId,
+    );
+    if (parsed.kind === "skip") continue;
+    if (parsed.kind === "invalid") {
+      if (messages.length > 0) {
+        messages.splice(1);
+        historyFallback = "latest_only";
+        break;
+      }
+      return {
+        messages: [],
+        windowLimitReached: false,
+        errorReason: parsed.reason,
+      };
+    }
+    previousStep = parsed.step;
+    messages.push(parsed.message);
+  }
+  return { messages, windowLimitReached, historyFallback };
+}
+
+export function collectAuthorization(
+  payload: HookPayload,
+  options: { allowPayloadAuthorization?: boolean } = {},
+): {
   auth: AuthorizationEvidence;
   diagnostics: AuthorizationDiagnostics;
 } {
-  if (payload.authorization !== undefined && payload.authorization !== null) {
+  if (
+    options.allowPayloadAuthorization === true &&
+    payload.authorization !== undefined &&
+    payload.authorization !== null
+  ) {
     const auth = validateAuthorization(payload.authorization);
     const count =
       (auth.latest_user_message ? 1 : 0) + auth.relevant_prior_messages.length;
@@ -218,15 +350,7 @@ export function collectAuthorization(payload: HookPayload): {
       artifactDir.length === 0 ||
       basename(artifactDir) !== conversationId
     ) {
-      return {
-        auth: unavailable(),
-        diagnostics: {
-          source: "agy_transcript",
-          availability: "unavailable",
-          messageCount: 0,
-          rejectedReason: "conversation_mismatch",
-        },
-      };
+      return unavailableResult("agy_transcript", "conversation_mismatch");
     }
 
     let transcriptPresent = false;
@@ -235,29 +359,14 @@ export function collectAuthorization(payload: HookPayload): {
       transcriptPresent = true;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-        return {
-          auth: unavailable(),
-          diagnostics: {
-            source: "agy_transcript",
-            availability: "unavailable",
-            messageCount: 0,
-            rejectedReason: "transcript_stat_failed",
-          },
-        };
+        return unavailableResult("agy_transcript", "transcript_stat_failed");
       }
     }
     if (!transcriptPresent) {
-      const fallback = lastUserInputEvidence(payload.lastUserInput);
-      if (fallback) return fallback;
-      return {
-        auth: unavailable(),
-        diagnostics: {
-          source: "agy_transcript",
-          availability: "unavailable",
-          messageCount: 0,
-          rejectedReason: "transcript_missing",
-        },
-      };
+      return (
+        lastUserInputEvidence(payload.lastUserInput) ??
+        unavailableResult("agy_transcript", "transcript_missing")
+      );
     }
 
     let realArtifact: string;
@@ -266,15 +375,7 @@ export function collectAuthorization(payload: HookPayload): {
       realArtifact = realpathSync(artifactDir);
       realTranscript = realpathSync(transcriptPath);
     } catch {
-      return {
-        auth: unavailable(),
-        diagnostics: {
-          source: "agy_transcript",
-          availability: "unavailable",
-          messageCount: 0,
-          rejectedReason: "canonicalize_failed",
-        },
-      };
+      return unavailableResult("agy_transcript", "canonicalize_failed");
     }
 
     const expectedFull = join(
@@ -291,205 +392,70 @@ export function collectAuthorization(payload: HookPayload): {
     );
     if (realTranscript !== expectedFull && realTranscript !== expectedCompact) {
       // Never fall back to lastUserInput when transcriptPath points outside the owned conversation.
-      return {
-        auth: unavailable(),
-        diagnostics: {
-          source: "agy_transcript",
-          availability: "unavailable",
-          messageCount: 0,
-          rejectedReason: "foreign_transcript_path",
-        },
-      };
+      return unavailableResult("agy_transcript", "foreign_transcript_path");
     }
 
-    const tail = readTailUtf8(realTranscript);
+    let tail = readTailUtf8(realTranscript, INITIAL_TAIL_BYTES);
     if (!tail) {
-      return {
-        auth: unavailable(),
-        diagnostics: {
-          source: "agy_transcript",
-          availability: "unavailable",
-          messageCount: 0,
-          rejectedReason: "transcript_read_failed",
-        },
-      };
+      return unavailableResult("agy_transcript", "transcript_read_failed");
     }
 
-    const messages: UserMessage[] = [];
-    let previousStep: number | null = null;
-    let windowLimitReached = false;
-    let historyFallback: string | undefined;
-
-    const lines = tail.text
-      .split(/\r?\n/)
-      .filter((line) => line.trim().length > 0);
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      if (messages.length >= USER_MESSAGE_LIMIT) {
-        windowLimitReached = true;
-        break;
+    let scan = scanTranscriptTail(tail, currentStep, conversationId);
+    // Expand to 4 MiB only when the initial 256 KiB tail did not fill the 5-message window.
+    if (
+      !scan.errorReason &&
+      scan.messages.length < USER_MESSAGE_LIMIT &&
+      tail.tailUsed &&
+      !scan.historyFallback
+    ) {
+      const expanded = readTailUtf8(realTranscript, MAX_TAIL_BYTES);
+      if (expanded) {
+        tail = expanded;
+        scan = scanTranscriptTail(tail, currentStep, conversationId);
       }
-      let entry: unknown;
-      try {
-        entry = JSON.parse(lines[i]);
-      } catch {
-        if (messages.length > 0) {
-          messages.splice(1);
-          historyFallback = "latest_only";
-          break;
-        }
-        return {
-          auth: unavailable(),
-          diagnostics: {
-            source: "agy_transcript",
-            availability: "unavailable",
-            messageCount: 0,
-            transcriptBytesRead: tail.bytesRead,
-            transcriptTailUsed: tail.tailUsed,
-            rejectedReason: "malformed_transcript",
-          },
-        };
-      }
+    }
 
-      if (!isPlainObject(entry)) {
-        if (messages.length > 0) {
-          messages.splice(1);
-          historyFallback = "latest_only";
-          break;
-        }
-        return {
-          auth: unavailable(),
-          diagnostics: {
-            source: "agy_transcript",
-            availability: "unavailable",
-            messageCount: 0,
-            rejectedReason: "malformed_transcript",
-          },
-        };
-      }
-
-      const step = entry.step_index;
-      if (typeof step !== "number" || !Number.isInteger(step) || step < 0) {
-        if (messages.length > 0) {
-          messages.splice(1);
-          historyFallback = "latest_only";
-          break;
-        }
-        return {
-          auth: unavailable(),
-          diagnostics: {
-            source: "agy_transcript",
-            availability: "unavailable",
-            messageCount: 0,
-            rejectedReason: "malformed_transcript",
-          },
-        };
-      }
-
-      if (
-        (currentStep !== null && step >= currentStep) ||
-        entry.type !== "USER_INPUT" ||
-        entry.source !== "USER_EXPLICIT"
-      ) {
-        continue;
-      }
-
-      if (
-        entry.status !== "DONE" ||
-        (previousStep !== null && step >= previousStep) ||
-        typeof entry.content !== "string"
-      ) {
-        if (messages.length > 0) {
-          messages.splice(1);
-          historyFallback = "latest_only";
-          break;
-        }
-        return {
-          auth: unavailable(),
-          diagnostics: {
-            source: "agy_transcript",
-            availability: "unavailable",
-            messageCount: 0,
-            rejectedReason: "invalid_user_entry",
-          },
-        };
-      }
-
-      const text = stripUserRequestWrapper(entry.content);
-      if (text.length === 0) {
-        if (messages.length > 0) {
-          messages.splice(1);
-          historyFallback = "latest_only";
-          break;
-        }
-        return {
-          auth: unavailable(),
-          diagnostics: {
-            source: "agy_transcript",
-            availability: "unavailable",
-            messageCount: 0,
-            rejectedReason: "empty_user_entry",
-          },
-        };
-      }
-
-      previousStep = step;
-      messages.push({
-        id: `${conversationId}:${step}`,
-        role: "user",
-        text,
-        source: "agy_transcript",
+    if (scan.errorReason) {
+      return unavailableResult("agy_transcript", scan.errorReason, {
+        transcriptBytesRead: tail.bytesRead,
+        transcriptTailUsed: tail.tailUsed,
       });
     }
 
-    if (messages.length > 0) {
-      messages.reverse();
-      const latest = messages.pop() ?? null;
+    if (scan.messages.length > 0) {
+      scan.messages.reverse();
+      const latest = scan.messages.pop() ?? null;
       return {
         auth: {
           availability: "available",
           latest_user_message: latest,
-          relevant_prior_messages: messages,
+          relevant_prior_messages: scan.messages,
         },
         diagnostics: {
           source: "agy_transcript",
           availability: "available",
-          messageCount: (latest ? 1 : 0) + messages.length,
+          messageCount: (latest ? 1 : 0) + scan.messages.length,
           transcriptBytesRead: tail.bytesRead,
           transcriptTailUsed: tail.tailUsed,
-          windowLimitReached,
-          historyFallback,
+          windowLimitReached: scan.windowLimitReached,
+          historyFallback: scan.historyFallback,
         },
       };
     }
 
-    const fallback = lastUserInputEvidence(payload.lastUserInput);
-    if (fallback) return fallback;
-
-    return {
-      auth: unavailable(),
-      diagnostics: {
-        source: "agy_transcript",
-        availability: "unavailable",
-        messageCount: 0,
+    return (
+      lastUserInputEvidence(payload.lastUserInput) ??
+      unavailableResult("agy_transcript", "no_user_messages", {
         transcriptBytesRead: tail.bytesRead,
         transcriptTailUsed: tail.tailUsed,
-        rejectedReason: "no_user_messages",
-      },
-    };
+      })
+    );
   }
 
-  const fallback = lastUserInputEvidence(payload.lastUserInput);
-  if (fallback) return fallback;
-
-  return {
-    auth: unavailable(),
-    diagnostics: {
-      source: "none",
-      availability: "unavailable",
-      messageCount: 0,
-      rejectedReason: "missing_authorization",
-    },
-  };
+  return (
+    lastUserInputEvidence(payload.lastUserInput) ??
+    unavailableResult("none", "missing_authorization")
+  );
 }
 
 export function computeAuthorizationEpoch(

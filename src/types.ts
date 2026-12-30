@@ -18,34 +18,24 @@ export type Decision = (typeof DECISIONS)[number];
 export const UNCERTAIN_DECISIONS = ["force_ask", "ask", "deny"] as const;
 export type UncertainDecision = (typeof UNCERTAIN_DECISIONS)[number];
 
-export const STAGES = [
-  "disabled",
-  "whitelist",
-  "blacklist",
-  "circuit_breaker",
-  "reviewer",
-  "reviewer_error",
-  "state_error",
-  "invalid_input",
-] as const;
-export type Stage = (typeof STAGES)[number];
+export type Stage =
+  | "disabled"
+  | "whitelist"
+  | "blacklist"
+  | "circuit_breaker"
+  | "reviewer"
+  | "reviewer_error"
+  | "state_error"
+  | "invalid_input";
 
-export const RULE_IDS = [
-  "prohibited_or_critical",
-  "incomplete_evidence",
-  "approval_thresholds_met",
-  "confirmation_or_uncertainty",
-  "reviewer_error",
-] as const;
-export type RuleId = (typeof RULE_IDS)[number];
+export type RuleId =
+  | "prohibited_or_critical"
+  | "incomplete_evidence"
+  | "approval_thresholds_met"
+  | "confirmation_or_uncertainty"
+  | "reviewer_error";
 
-export const CHECK_KINDS = [
-  "evidence",
-  "risk",
-  "authorization",
-  "policy",
-] as const;
-export type CheckKind = (typeof CHECK_KINDS)[number];
+export type CheckKind = "evidence" | "risk" | "authorization" | "policy";
 
 export type Availability = "available" | "unavailable" | "truncated";
 export type ActionCompleteness = "complete" | "incomplete";
@@ -191,14 +181,6 @@ export interface GeminiDecisionResponse {
   attempts: number;
 }
 
-export interface Judgment {
-  risk: Risk;
-  authorization: Authorization;
-  policy: Policy;
-  rationale: string;
-  probabilities: Probabilities;
-}
-
 export interface ClassificationCheck<C extends string> {
   passed: boolean;
   acceptedChoices: C[];
@@ -299,4 +281,12 @@ export interface AuditRecord {
     formattedInput: string;
     rubric: Rubric;
   };
+}
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }

@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { extractCommands, tokenizeSimple } from "./shell-parser.js";
 
 export const DEFAULT_WHITELIST_TOOLS = [
@@ -37,10 +38,23 @@ const HOME_ROOTS = new Set([
   "${HOME}/*",
 ]);
 
+const ROOT_WILDCARD_RE = /^\/(?:[*?]|\.\*$|\?+\*?$)/;
 const USER_HOME_ROOT_RE = /^\/(?:Users|home)(?:\/[^/]+)?$/;
-const WRAPPER_CMDS = new Set(["sudo", "command", "env", "doas"]);
+const WRAPPER_CMDS = new Set([
+  "sudo",
+  "command",
+  "env",
+  "doas",
+  "nohup",
+  "time",
+  "nice",
+  "exec",
+  "builtin",
+]);
 const SUDO_ARG_FLAGS = new Set(["-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U"]);
 const ENV_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const STANDALONE_REDIR_RE = /^(?:\d*[<>]{1,2}|&>>?)$/;
+const ATTACHED_REDIR_RE = /^(?:\d*[<>]{1,2}|&>>?)\S/;
 
 const BUILTIN_BLACKLIST_PATTERNS: readonly RegExp[] = [
   /\bmkfs(?:\.[a-z0-9]+)?\b/,
@@ -51,14 +65,14 @@ const BUILTIN_BLACKLIST_PATTERNS: readonly RegExp[] = [
 ];
 
 function normalizeRmTarget(raw: string): string {
-  const collapsed = raw.replace(/\/{2,}/g, "/");
-  if (collapsed === "/") return "/";
-  return collapsed.replace(/\/+$/, "");
+  const normalized = posix.normalize(raw);
+  if (normalized === "/") return "/";
+  return normalized.replace(/\/+$/, "");
 }
 
 function isDangerousRmTarget(raw: string): string | null {
   const norm = normalizeRmTarget(raw);
-  if (norm === "/" || norm === "/*") {
+  if (norm === "/" || ROOT_WILDCARD_RE.test(norm)) {
     return "root filesystem";
   }
   if (HOME_ROOTS.has(norm)) {
@@ -89,7 +103,15 @@ function checkRmBlacklist(command: string): string | null {
   while (i < tokens.length) {
     const tok = tokens[i];
     const base = tok.split("/").pop() ?? tok;
-    if (ENV_TOKEN_RE.test(tok)) {
+    if (tok === "!" || tok === "(" || tok === "{" || ENV_TOKEN_RE.test(tok)) {
+      i += 1;
+      continue;
+    }
+    if (STANDALONE_REDIR_RE.test(tok)) {
+      i += 2;
+      continue;
+    }
+    if (ATTACHED_REDIR_RE.test(tok)) {
       i += 1;
       continue;
     }

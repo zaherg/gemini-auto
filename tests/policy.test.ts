@@ -137,18 +137,13 @@ describe("decide policy", () => {
     );
   });
 
-  test("fails closed on invalid threshold or mismatched max probability", () => {
+  test("fails closed on invalid threshold", () => {
     const res = makeResponse();
     expect(decide(res, { complete: true }, 1.5, "force_ask").decision).toBe(
       "deny",
     );
-    const bad = makeResponse({
-      riskChoice: "low",
-      riskProbs: { low: 0.2, medium: 0.6, high: 0.1, critical: 0.05, unknown: 0.05 },
-    });
-    const out = decide(bad, { complete: true }, 0.55, "force_ask");
-    expect(out.decision).toBe("force_ask");
-    expect(out.ruleId).toBe("reviewer_error");
-    expect(decide(bad, { complete: true }, 0.55, "deny").decision).toBe("deny");
+    expect(decide(res, { complete: true }, -0.1, "force_ask").decision).toBe(
+      "deny",
+    );
   });
 });

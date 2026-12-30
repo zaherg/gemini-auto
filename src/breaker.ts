@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { CircuitBreakerConfig, Decision } from "./types.js";
+import { sleep, type CircuitBreakerConfig, type Decision } from "./types.js";
 
 const LOCK_TIMEOUT_MS = 1000;
 const LOCK_POLL_MS = 15;
@@ -43,34 +43,46 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-function isStaleLock(lockPath: string): boolean {
+interface LockInspection {
+  stale: boolean;
+  ino?: number;
+  mtimeMs?: number;
+}
+
+function inspectLock(lockPath: string): LockInspection {
   try {
     const stat = statSync(lockPath);
     const raw = readFileSync(lockPath, "utf8");
     if (raw.trim().length > 0) {
       const parsed = JSON.parse(raw) as { pid?: unknown; createdAt?: unknown };
-      if (typeof parsed.createdAt === "number") {
-        if (Date.now() - parsed.createdAt > STALE_LOCK_MS) {
-          return true;
-        }
-      }
-      if (typeof parsed.pid === "number" && !isProcessAlive(parsed.pid)) {
-        return true;
-      }
-      return false;
+      const old =
+        typeof parsed.createdAt === "number" &&
+        Date.now() - parsed.createdAt > STALE_LOCK_MS;
+      const dead =
+        typeof parsed.pid === "number" && !isProcessAlive(parsed.pid);
+      return {
+        stale: old || dead,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+      };
     }
-    return Date.now() - stat.mtimeMs > STALE_LOCK_MS;
+    return {
+      stale: Date.now() - stat.mtimeMs > STALE_LOCK_MS,
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+    };
   } catch {
     try {
-      return Date.now() - statSync(lockPath).mtimeMs > STALE_LOCK_MS;
+      const stat = statSync(lockPath);
+      return {
+        stale: Date.now() - stat.mtimeMs > STALE_LOCK_MS,
+        ino: stat.ino,
+        mtimeMs: stat.mtimeMs,
+      };
     } catch {
-      return false;
+      return { stale: false };
     }
   }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function loadState(filePath: string): BreakerState {
@@ -206,9 +218,14 @@ export async function withBreakerLock<T>(
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") {
         throw err;
       }
-      if (isStaleLock(lockPath)) {
+      const info = inspectLock(lockPath);
+      if (info.stale && info.ino !== undefined && info.mtimeMs !== undefined) {
+        await sleep(LOCK_POLL_MS);
         try {
-          unlinkSync(lockPath);
+          const current = statSync(lockPath);
+          if (current.ino === info.ino && current.mtimeMs === info.mtimeMs) {
+            unlinkSync(lockPath);
+          }
         } catch {
           // Another process may have removed or replaced it.
         }

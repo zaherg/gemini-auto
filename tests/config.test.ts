@@ -106,11 +106,17 @@ describe("config", () => {
 
   test("redacts token-like secrets from errors", () => {
     const raw =
-      "error AIzaSyTestKey1234567890 Bearer abc.def-ghi x-goog-api-key: secret123 ya29.token123";
+      "error AIzaSyTestKey1234567890 Bearer abc.def-ghi Basic dXNlcjpwYXNz x-goog-api-key: secret123 ya29.token123 https://alice:hunter2@host.example/api curl -u bob:pw123 API_TOKEN=tokval123 ghp_1234567890abcdef1234 sk-1234567890abcdef1234";
     const redacted = redactSecrets(raw);
     expect(redacted).not.toContain("AIzaSyTestKey");
     expect(redacted).not.toContain("abc.def-ghi");
+    expect(redacted).not.toContain("dXNlcjpwYXNz");
     expect(redacted).not.toContain("secret123");
     expect(redacted).not.toContain("ya29.token123");
+    expect(redacted).not.toContain("hunter2");
+    expect(redacted).not.toContain("pw123");
+    expect(redacted).not.toContain("tokval123");
+    expect(redacted).not.toContain("ghp_1234567890");
+    expect(redacted).not.toContain("sk-1234567890");
   });
 });

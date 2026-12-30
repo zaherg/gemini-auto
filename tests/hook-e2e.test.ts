@@ -79,6 +79,22 @@ describe("built bundle e2e (bun and node)", () => {
       );
       expect(badCfg.exitCode).toBe(0);
       expect((JSON.parse(badCfg.stdout) as { decision: string }).decision).toBe("deny");
+
+      const oversized = JSON.stringify({
+        conversationId: `e2e-big-${runtime}`,
+        toolCall: {
+          name: "write_file",
+          args: { Content: "x".repeat(8 * 1024 * 1024 + 1024) },
+        },
+      });
+      const bigRes = runBundle(runtime, HOOK_BUNDLE, [], oversized, env);
+      expect(bigRes.exitCode).toBe(0);
+      const bigJson = JSON.parse(bigRes.stdout) as {
+        decision: string;
+        reason?: string;
+      };
+      expect(bigJson.decision).toBe("deny");
+      expect(bigJson.reason).toContain("8 MiB");
     }
   });
 

@@ -8,6 +8,8 @@ import {
   AUTHORIZATIONS,
   POLICIES,
   RISKS,
+  isPlainObject,
+  sleep,
   type Authorization,
   type ChoiceAnswer,
   type DecisionUsage,
@@ -192,10 +194,6 @@ export function defaultCommandRunner(
   });
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 function parseChoiceAnswer<C extends string>(
   raw: unknown,
   label: string,
@@ -298,10 +296,6 @@ export function parseDecisionOutput(
     durationMs,
     attempts,
   };
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export async function runGeminiDecision(
