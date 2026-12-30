@@ -1,0 +1,116 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  DEFAULT_CONFIG,
+  loadConfig,
+  parseConfigObject,
+  redactSecrets,
+  writeStarterConfig,
+} from "../src/config.js";
+
+const TEST_ROOT = join(import.meta.dir, "..", ".test-tmp");
+
+let dir: string;
+
+beforeEach(() => {
+  mkdirSync(TEST_ROOT, { recursive: true });
+  dir = mkdtempSync(join(TEST_ROOT, "config-"));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("config", () => {
+  test("returns defaults when config file does not exist", () => {
+    const loaded = loadConfig({
+      GEMINI_AUTO_CONFIG: join(dir, "missing.json"),
+      GEMINI_AUTO_DATA_DIR: join(dir, "data"),
+    });
+    expect(loaded.configFileExists).toBe(false);
+    expect(loaded.config.model).toBe(DEFAULT_CONFIG.model);
+    expect(loaded.config.probabilityThreshold).toBe(0.55);
+    expect(loaded.config.uncertainDecision).toBe("force_ask");
+    expect(loaded.effectiveWhitelist.has("read_file")).toBe(true);
+  });
+
+  test("loads file overrides and applies env overrides on top", () => {
+    const cfgPath = join(dir, "config.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        model: "gemini-decision-1",
+        probabilityThreshold: 0.7,
+        uncertainDecision: "ask",
+        extraWhitelistTools: ["my_safe_tool"],
+        blacklistPatterns: ["danger-cmd"],
+        instructions: { risk: "Custom risk rule" },
+        circuitBreaker: { maxConsecutiveDenials: 5 },
+      }),
+      "utf8",
+    );
+
+    const loaded = loadConfig({
+      GEMINI_AUTO_CONFIG: cfgPath,
+      GEMINI_AUTO_DATA_DIR: join(dir, "data"),
+      GEMINI_AUTO_MODEL: "gemini-decision-2",
+      GEMINI_AUTO_THRESHOLD: "0.62",
+      GEMINI_AUTO_ENABLED: "false",
+    });
+    expect(loaded.config.enabled).toBe(false);
+    expect(loaded.config.model).toBe("gemini-decision-2");
+    expect(loaded.config.probabilityThreshold).toBe(0.62);
+    expect(loaded.config.uncertainDecision).toBe("ask");
+    expect(loaded.config.circuitBreaker.maxConsecutiveDenials).toBe(5);
+    expect(loaded.effectiveWhitelist.has("my_safe_tool")).toBe(true);
+    expect(loaded.compiledBlacklist).toHaveLength(1);
+    expect(loaded.envOverrides).toEqual([
+      "GEMINI_AUTO_ENABLED",
+      "GEMINI_AUTO_MODEL",
+      "GEMINI_AUTO_THRESHOLD",
+    ]);
+  });
+
+  test("rejects unknown keys and invalid ranges", () => {
+    expect(() => parseConfigObject({ unknownKey: true })).toThrow(
+      "Unknown config key 'unknownKey'",
+    );
+    expect(() => parseConfigObject({ instructions: { extra: "x" } })).toThrow(
+      "Unknown config key 'instructions.extra'",
+    );
+    expect(() => parseConfigObject({ circuitBreaker: { foo: 1 } })).toThrow(
+      "Unknown config key 'circuitBreaker.foo'",
+    );
+    expect(() => parseConfigObject({ requestTimeoutSec: 30 })).toThrow();
+    expect(() => parseConfigObject({ probabilityThreshold: 1.1 })).toThrow();
+    expect(() =>
+      parseConfigObject({
+        circuitBreaker: { windowSize: 3, windowDenialThreshold: 4 },
+      }),
+    ).toThrow();
+    expect(() =>
+      parseConfigObject({ instructions: { policy: "   " } }),
+    ).toThrow();
+    expect(() =>
+      parseConfigObject({ instructions: { policy: "a".repeat(4097) } }),
+    ).toThrow();
+  });
+
+  test("writeStarterConfig is idempotent unless forced", () => {
+    const cfgPath = join(dir, "nested", "config.json");
+    expect(writeStarterConfig(cfgPath, false).written).toBe(true);
+    expect(writeStarterConfig(cfgPath, false).written).toBe(false);
+    expect(writeStarterConfig(cfgPath, true).written).toBe(true);
+  });
+
+  test("redacts token-like secrets from errors", () => {
+    const raw =
+      "error AIzaSyTestKey1234567890 Bearer abc.def-ghi x-goog-api-key: secret123 ya29.token123";
+    const redacted = redactSecrets(raw);
+    expect(redacted).not.toContain("AIzaSyTestKey");
+    expect(redacted).not.toContain("abc.def-ghi");
+    expect(redacted).not.toContain("secret123");
+    expect(redacted).not.toContain("ya29.token123");
+  });
+});

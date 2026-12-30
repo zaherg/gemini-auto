@@ -1,0 +1,12 @@
+{
+  "name": "gemini-auto",
+  "displayName": "Gemini Auto-Approve",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Auto-approval PreToolUse hook for Antigravity powered by Google's Gemini Decisions API via the gemini-api CLI.",
+  "author": {
+    "name": "zaherg"
+  },
+  "homepage": "https://github.com/zaherg/gemini-auto",
+  "repository": "https://github.com/zaherg/gemini-auto"
+}

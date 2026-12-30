@@ -1,0 +1,16 @@
+{
+  "gemini-auto": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-js.sh ./dist/hooks/pre-tool-use.js",
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

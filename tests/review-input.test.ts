@@ -1,0 +1,134 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildReviewInput, inspectScripts } from "../src/review-input.js";
+
+const TEST_ROOT = join(import.meta.dir, "..", ".test-tmp");
+
+let dir: string;
+
+beforeEach(() => {
+  mkdirSync(TEST_ROOT, { recursive: true });
+  dir = mkdtempSync(join(TEST_ROOT, "review-input-"));
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("review-input", () => {
+  test("inspects scripts inside workspace, truncates at 4000 bytes, and rejects outside paths", () => {
+    writeFileSync(join(dir, "small.sh"), "echo hello\n", "utf8");
+    const small = inspectScripts("bash small.sh", [dir], dir);
+    expect(small.status).toBe("complete");
+    expect(small.evidence[0].content).toBe("echo hello\n");
+
+    writeFileSync(join(dir, "big.sh"), "a".repeat(5000), "utf8");
+    const big = inspectScripts("bash big.sh", [dir], dir);
+    expect(big.status).toBe("truncated");
+    expect(big.evidence[0].bytes).toBe(4000);
+
+    const missing = inspectScripts("bash missing.sh", [dir], dir);
+    expect(missing.status).toBe("missing");
+
+    const outside = inspectScripts("bash /etc/hosts", [dir], dir);
+    expect(outside.status).toBe("missing");
+    expect(outside.evidence[0].content).toBeUndefined();
+
+    // Bun subcommands are not script files.
+    for (const cmd of ["bun test", "bun run build", "bun install"]) {
+      const sub = inspectScripts(cmd, [dir], dir);
+      expect(sub.status).toBe("not_inspected");
+      expect(sub.evidence).toEqual([]);
+    }
+
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "task.ts"), "console.log(1);\n", "utf8");
+    const bunScript = inspectScripts("bun scripts/task.ts", [dir], dir);
+    expect(bunScript.status).toBe("complete");
+    expect(bunScript.evidence[0].path).toBe("scripts/task.ts");
+  });
+
+  test("trims oldest prior messages to fit context budget while keeping latest and action", () => {
+    const prior = Array.from({ length: 4 }, (_, i) => ({
+      id: `p${i}`,
+      role: "user",
+      source: "fixture",
+      text: `prior-${i}-` + "z".repeat(120),
+    }));
+    const input = buildReviewInput(
+      {
+        toolCall: { name: "run_command", args: { CommandLine: "bun test" } },
+        workspacePaths: [dir],
+        authorization: {
+          availability: "available",
+          latest_user_message: {
+            id: "latest",
+            role: "user",
+            source: "fixture",
+            text: "Run tests now",
+          },
+          relevant_prior_messages: prior,
+        },
+      },
+      { contextBudgetBytes: 500, inspectFiles: false },
+    );
+
+    expect(input.complete).toBe(true);
+    expect(input.authorization.latest_user_message?.text).toBe("Run tests now");
+    expect(input.contextWindow.droppedPriorMessages).toBeGreaterThan(0);
+    expect(input.formattedText).toContain("CommandLine: bun test");
+    expect(input.formattedText).toContain("Latest user message: Run tests now");
+  });
+
+  test("resolves relative scripts against args.Cwd when it differs from payload.cwd", () => {
+    const sub = join(dir, "sub");
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, "run.sh"), "echo ok\n", "utf8");
+
+    const input = buildReviewInput(
+      {
+        cwd: dir,
+        workspacePaths: [dir],
+        toolCall: {
+          name: "run_command",
+          args: { CommandLine: "bash run.sh", Cwd: sub },
+        },
+        authorization: {
+          availability: "available",
+          latest_user_message: {
+            id: "u1",
+            role: "user",
+            source: "fixture",
+            text: "Run run.sh in sub",
+          },
+          relevant_prior_messages: [],
+        },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: true },
+    );
+    expect(input.completeness.scripts).toBe("complete");
+    expect(input.evidence[0].content).toBe("echo ok\n");
+  });
+
+  test("marks action incomplete when run_command lacks CommandLine", () => {
+    const input = buildReviewInput(
+      {
+        toolCall: { name: "run_command", args: {} },
+        authorization: {
+          availability: "available",
+          latest_user_message: {
+            id: "u1",
+            role: "user",
+            source: "fixture",
+            text: "Run it",
+          },
+          relevant_prior_messages: [],
+        },
+      },
+      { contextBudgetBytes: 24576, inspectFiles: false },
+    );
+    expect(input.completeness.action).toBe("incomplete");
+    expect(input.complete).toBe(false);
+  });
+});

@@ -1,0 +1,77 @@
+import { describe, expect, test } from "bun:test";
+import {
+  DEFAULT_WHITELIST_TOOLS,
+  checkHardBlacklist,
+  isWhitelistedTool,
+} from "../src/rules.js";
+
+describe("rules", () => {
+  test("whitelists known read-only and workflow tools", () => {
+    const set = new Set<string>(DEFAULT_WHITELIST_TOOLS);
+    expect(isWhitelistedTool("read_file", set)).toBe(true);
+    expect(isWhitelistedTool("update_steps", set)).toBe(true);
+    expect(isWhitelistedTool("send_message", set)).toBe(true);
+    expect(isWhitelistedTool("run_command", set)).toBe(false);
+    expect(isWhitelistedTool("write_file", set)).toBe(false);
+  });
+
+  test("blocks destructive commands including chained and substituted invocations", () => {
+    const blocked = [
+      "rm -rf /",
+      "rm -rf -- /",
+      "rm -rf /tmp/ok /",
+      "rm -r -f /",
+      "rm --recursive --force /*",
+      "rm -rf ~",
+      "rm -rf ~/",
+      "rm -rf $HOME",
+      "rm -rf ${HOME}/*",
+      "rm -rf /etc/ssh",
+      "rm -rf /Users",
+      "rm -rf /Users/alice",
+      "rm -rf /Users/alice/",
+      "rm -rf /home/alice",
+      "sudo rm -rf /Users/alice",
+      "sudo -u root rm -rf /",
+      "rm -rf .git",
+      "/bin/rm -rf .git",
+      "rm -rf /repo/.git/",
+      "echo ok && $(rm -rf /)",
+      "echo $(echo $( (rm -rf /) ))",
+      "echo `FOO=1 rm -rf .git`",
+      "mkfs.ext4 /dev/sda1",
+      "fdisk /dev/sda",
+      "dd if=/dev/zero of=/dev/sda",
+      ":(){ :|:& };:",
+      "chmod -R 777 /",
+      "chmod 777 /etc",
+    ];
+    for (const cmd of blocked) {
+      expect(checkHardBlacklist(cmd)).not.toBeNull();
+    }
+  });
+
+  test("allows ordinary development commands and scoped temp cleanup", () => {
+    const allowed = [
+      "bun test",
+      "git status",
+      "rm -rf ./dist",
+      "rm -rf /tmp/my-build-cache",
+      "rm -rf /Users/alice/Code/project/.tmp",
+      "rm -rf ~/Code/app/dist",
+      "rm -f notes.txt",
+      "chmod 644 README.md",
+      "echo '$(rm -rf /)'",
+    ];
+    for (const cmd of allowed) {
+      expect(checkHardBlacklist(cmd)).toBeNull();
+    }
+  });
+
+  test("applies custom blacklist patterns", () => {
+    expect(
+      checkHardBlacklist("echo ok && custom-danger --now", [/custom-danger/]),
+    ).not.toBeNull();
+    expect(checkHardBlacklist("echo ok", [/custom-danger/])).toBeNull();
+  });
+});

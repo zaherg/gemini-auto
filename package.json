@@ -1,0 +1,20 @@
+{
+  "name": "gemini-auto",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bun run scripts/build.ts",
+    "test": "bun test",
+    "validate": "agy plugin validate . --strict --json",
+    "doctor": "bun cli.ts doctor --json",
+    "eval:live": "bun cli.ts eval evals/scenarios.jsonl --live"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/node": "^26.6.12",
+    "typescript": "^7.1.2"
+  }
+}
